@@ -4,6 +4,10 @@ Every route calls the same service layer as the MCP tools. People sign in
 once with an admin-scoped token, which sets a signed HttpOnly session cookie
 for 7 days; the cookie holds only the client id, re-checked on every request
 so a revoked token ends its sessions.
+
+With TAILSCALE_LOGINS set, people on the tailnet need no token: the login
+`tailscale serve` vouches for signs them in as its own admin client
+(`tailscale:<login>`, made on first sign-in; revoke it to lock them out).
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import difflib
 import json
 from datetime import datetime, timezone
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -143,8 +148,51 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
     env.globals.update(KINDS=KINDS, STATUSES=STATUSES, public_url=settings.public_url,
                        semantic_status=_semantic_status)
 
+    loopback_public = settings.public_host in ("localhost", "127.0.0.1", "::1")
+
+    def tailscale_login(request: Request) -> str | None:
+        """The allow-listed login `tailscale serve` vouches for, or None.
+
+        Serve sets Tailscale-User-Login for people on the tailnet and drops
+        any copy the client sent. It is believed only for requests that came
+        through serve: addressed to the tailnet name and arriving from a
+        proxy address (the app's port listens on 127.0.0.1 only)."""
+        if not settings.tailscale_logins or loopback_public:
+            return None
+        host = (urlsplit("//" + request.headers.get("host", "")).hostname or "").lower()
+        if host != settings.public_host:
+            return None
+        try:
+            peer = ip_address(request.client.host if request.client else "")
+        except ValueError:
+            return None
+        if not any(peer in net for net in settings.tailscale_proxies):
+            return None
+        login = request.headers.get("tailscale-user-login", "").strip().lower()
+        return login if login in settings.tailscale_logins else None
+
+    async def tailscale_sign_in(request: Request, login: str) -> str | None:
+        async with db.engine().begin() as conn:
+            cid = await admin.tailscale_client(conn, login)
+        if cid is None:
+            return None
+        request.session.clear()
+        # "ts" binds the session to the login: if a request arrives without
+        # it (another device, the cookie copied elsewhere), the session ends.
+        request.session.update(cid=str(cid), ts=login)
+        return str(cid)
+
     async def current(request: Request) -> Caller | None:
+        ts = tailscale_login(request)
+        if request.session.get("ts") and request.session["ts"] != ts:
+            request.session.clear()
         cid = request.session.get("cid")
+        # Signing in on GET only: an unsafe request with no session cookie
+        # (SameSite=strict withholds it cross-site) must not act as anyone.
+        # After "Sign out", ts_off keeps the person out until they choose
+        # "Continue as" on the sign-in page.
+        if not cid and ts and not request.session.get("ts_off") and request.method in ("GET", "HEAD"):
+            cid = await tailscale_sign_in(request, ts)
         if not cid:
             return None
         async with db.engine().connect() as conn:
@@ -175,7 +223,15 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
 
     async def login(request: Request):
         error = None
-        if request.method == "POST":
+        ts = tailscale_login(request)
+        if request.method == "POST" and (await request.form()).get("via") == "tailscale":
+            if ts is None:
+                error = "Tailscale did not identify you as a login allowed in TAILSCALE_LOGINS."
+            elif await tailscale_sign_in(request, ts):
+                return RedirectResponse("/", 303)
+            else:
+                error = f"The client for {ts} has been revoked on Clients & tokens."
+        elif request.method == "POST":
             form = await request.form()
             token = str(form.get("token", "")).strip()
             async with db.engine().begin() as conn:
@@ -188,11 +244,13 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
                 request.session.clear()
                 request.session["cid"] = str(row["id"])
                 return RedirectResponse("/", 303)
-        return templates.TemplateResponse(request, "login.html", {"error": error},
+        return templates.TemplateResponse(request, "login.html", {"error": error, "ts_login": ts},
                                           status_code=401 if error else 200)
 
     async def logout(request: Request):
         request.session.clear()
+        if settings.tailscale_logins:
+            request.session["ts_off"] = True
         return RedirectResponse("/login", 303)
 
     # ---- entries ---------------------------------------------------------

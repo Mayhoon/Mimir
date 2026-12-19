@@ -172,7 +172,32 @@ their briefings.
 
 ## Web UI
 
-Sign in at `/login` with an admin-scoped token. The six screens:
+Sign in at `/login` with an admin-scoped token, or let Tailscale sign you in:
+put your Tailscale login in `TAILSCALE_LOGINS` in `.env` and restart. Then,
+on any of your devices on the tailnet, the UI opens without a token.
+
+How the Tailscale sign-in works and what it trusts:
+
+- `tailscale serve` adds a `Tailscale-User-Login` header to every request
+  from a person on the tailnet, and drops any copy the browser sent. Devices
+  with a tag carry no person, so they get no header.
+- Mímir believes the header only for allow-listed logins, and only on requests
+  addressed to the `PUBLIC_URL` name that arrive from a proxy address
+  (`TAILSCALE_PROXY_IPS`). The app port listens on 127.0.0.1 only, so the only
+  thing that can reach it from outside the Pi is `serve`.
+- Each login signs in as its own admin client, `tailscale:<login>`, made on
+  first sign-in. Your edits carry that name. Revoke it on Clients & tokens to
+  lock that login out.
+- The session cookie is tied to the login. A request without that login's
+  header ends the session.
+- Sign-in happens on page loads only, never on a form post, so the
+  `SameSite=strict` cookie still guards against cross-site posts.
+- *Sign out* keeps you out until you choose *Continue as …* on the sign-in
+  page.
+
+Agents still use tokens: they have no Tailscale login of their own.
+
+The six screens:
 
 | Screen | What it does |
 |---|---|

@@ -28,12 +28,18 @@ def _free_port() -> int:
 
 @pytest.fixture(scope="module")
 def server(world):
+    # Ollama configured but unreachable: the fallback path agents hit when the GPU box is down.
+    yield from run_server(lambda port: {"PUBLIC_URL": f"http://localhost:{port}", "EMBED_PROVIDER": "ollama",
+                                        "EMBED_BASE_URL": "http://127.0.0.1:9"})
+
+
+def run_server(env):
+    """Start the real server on a free port with env(port) on top of ours;
+    yields its base URL on localhost."""
     port = _free_port()
     proc = subprocess.Popen(
         [sys.executable, "-m", "mimir.cli", "serve", "--port", str(port)], cwd=ROOT,
-        # Ollama configured but unreachable: the fallback path agents hit when the GPU box is down.
-        env={**os.environ, "PUBLIC_URL": f"http://localhost:{port}", "EMBED_PROVIDER": "ollama",
-             "EMBED_BASE_URL": "http://127.0.0.1:9"},
+        env={**os.environ, **env(port)},
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     base = f"http://localhost:{port}"
