@@ -200,6 +200,24 @@ async def revoke_client(conn: AsyncConnection, caller: Caller, client_id: str) -
                        {"i": UUID(str(client_id))})
 
 
+TAILSCALE_CLIENT_PREFIX = "tailscale:"
+
+
+async def tailscale_client(conn: AsyncConnection, login: str):
+    """The admin client a Tailscale login signs in to the web UI as, made on
+    its first sign-in. Its token is random and never shown: it exists so the
+    person's edits have an author and so revoking it on Clients & tokens
+    locks that login out. Returns None once it has been revoked."""
+    name = TAILSCALE_CLIENT_PREFIX + login
+    row = (await conn.execute(text("""
+        UPDATE clients SET last_seen_at = now() WHERE name = :n RETURNING id, revoked_at
+    """), {"n": name})).mappings().first()
+    if row is None:
+        made, _ = await create_client(conn, None, name, scopes=("admin", "read", "write"))
+        return made["id"]
+    return None if row["revoked_at"] else row["id"]
+
+
 async def bootstrap_admin(conn: AsyncConnection, token: str | None) -> bool:
     """On an empty database, create the first admin from BOOTSTRAP_ADMIN_TOKEN.
     Returns whether it did."""
