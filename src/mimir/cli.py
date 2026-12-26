@@ -37,11 +37,17 @@ def main(argv: list[str] | None = None) -> None:
     sn = sub.add_parser("snippet", help="Print the agent snippet: for ~/.claude/CLAUDE.md, or for one repository.")
     sn.add_argument("--project", help="Name this project (for a repository's CLAUDE.md or AGENTS.md).")
 
+    sub.add_parser("krea-worker", help="Draw the Krea queue on this PC (settings: see mimir/krea_worker.py).")
+
     args = p.parse_args(argv)
     if args.cmd == "serve":
         import uvicorn
         uvicorn.run("mimir.app:create_app", factory=True, host=args.host, port=args.port,
                     reload=args.reload, proxy_headers=True, forwarded_allow_ips="127.0.0.1")
+        return
+    if args.cmd == "krea-worker":
+        from .krea_worker import main as work
+        work()
         return
     if args.cmd == "snippet":
         from .snippet import agent_snippet, user_snippet

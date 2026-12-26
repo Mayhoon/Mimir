@@ -98,6 +98,53 @@ task.
 **Agent setup**. It has the snippet naming that project, for the repository's
 `CLAUDE.md` or `AGENTS.md`, and the **commit hook** setup, below.
 
+## Krea queue
+
+Prompts for Krea, the picture generator on the owner's PC, wait in Mímir until
+there is time for them. Agents add them (`krea_add`), or you do on the **Krea
+queue** page; either starts and stops the drawing.
+
+- **The switch is off by default.** Start it until all is drawn, or for a set
+  time. It turns itself off when the queue is empty or the time is up, so
+  prompts added later never load the graphics card on their own.
+- **Stop works at once.** The picture being drawn is dropped and goes back into
+  the queue; the card is free within seconds.
+- **It gives way.** Before each prompt the worker looks for another Krea run,
+  for 8.5 GB of free video memory and for load, and waits if something is in
+  the way. After someone else's run it waits until Krea was quiet for two
+  minutes, so it does not step between the pictures of a series. The page says
+  what it waits for. It does not notice a game started while it draws: that
+  picture is finished first, or press Stop.
+- Three failures in a row stop the queue. *Retry* puts failed and cancelled
+  prompts back.
+- Agents cancel only what they added themselves; the page can cancel anything.
+- A batch with finished pictures is named at the top of the project's briefing,
+  with its folder, for as many days as the briefing looks back.
+
+Mímir only keeps the list. The drawing is done by a worker on the PC (Windows,
+where the generator is), which asks Mímir for work every 15 seconds:
+
+```powershell
+.venv\Scripts\mimir.exe krea-worker
+```
+
+It needs a write token of its own from **Clients & tokens**, not limited to
+projects, in `~/LocalAI/krea2/queue/worker.json`:
+
+```json
+{ "url": "https://<machine>.<tailnet>.ts.net", "token": "mm_…" }
+```
+
+`KREA` names the generator's folder if it is not `~/LocalAI/krea2`. Pictures go
+to `queue/<project>/<batch>/<name>_<job>_<nn>.png` in there and nowhere else: a
+prompt cannot name a place to write to, so an agent copies what it wants into
+its repository. Logs are beside them, in `queue/worker.log` and `queue/logs`.
+While it draws, the PC does not fall asleep.
+
+To have it ready after every sign-in, put a shortcut to
+`.venv\Scripts\pythonw.exe -m mimir.krea_worker` into the Startup folder
+(`shell:startup`).
+
 ## Backups
 
 The `backup` service writes one `pg_dump` a day into `./backups` on the host
@@ -197,7 +244,7 @@ How the Tailscale sign-in works and what it trusts:
 
 Agents still use tokens: they have no Tailscale login of their own.
 
-The six screens:
+The screens:
 
 | Screen | What it does |
 |---|---|
@@ -205,6 +252,7 @@ The six screens:
 | Entries | Filter by kind, state, tag and path (a file path or glob); sort by update, creation, priority or due date; hybrid search |
 | Entry detail | Edit with preview, status, links by short id, commits and suggested commits; click a history row for its diff and *Restore* |
 | Commits | Pushed commits per project, and suggested links to approve or dismiss |
+| Krea queue | Start and stop, what the worker is doing, batches with their folders, add, cancel and retry prompts |
 | Clients & tokens | Create (shown once), scopes, default project, revoke, last use |
 | Project settings | Name and description, commit hook setup, agent snippet, search status, retention, trash |
 
@@ -265,6 +313,7 @@ returns to the briefing when that time passes.
 | `add_requirement`, `add_reminder`, `record_decision` | One tool per kind, so each says when to use it |
 | `update_entry` | Edit your own entry; needs the version you read (`version_conflict` otherwise) |
 | `set_status` | Status and an optional note, on any entry |
+| `krea_add`, `krea_queue`, `krea_switch`, `krea_cancel` | The Krea queue (above): add prompts, look, start or stop, take your own out again |
 | `link_entries` | `implements`, `relates_to`, `blocks`, `supersedes` |
 
 Errors come back as JSON with a code: `not_found`, `forbidden`,

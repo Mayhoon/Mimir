@@ -24,6 +24,9 @@ projects: code changes, requirements, reminders and decisions.
   `add_requirement`, and things someone must not forget with `add_reminder`.
 - Edit an entry you wrote with `update_entry` (send the version you read).
   On other clients' entries, use `set_status` with a note.
+- Pictures from Krea, the generator on the owner's PC: put many or unhurried
+  ones into its queue with `krea_add` instead of running it yourself. Start
+  the queue (`krea_switch`) only when the owner said the PC is free.
 - Never store secrets or credentials.
 """
 

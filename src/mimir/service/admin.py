@@ -64,6 +64,22 @@ async def client_by_token(conn: AsyncConnection, token: str):
     """), {"h": hash_token(token)})).mappings().first()
 
 
+async def caller_by_token(conn: AsyncConnection, token: str) -> Caller | None:
+    """For a client that calls every few seconds: last_seen_at is written at
+    most once a minute."""
+    if not token.startswith(TOKEN_PREFIXES):
+        return None
+    row = (await conn.execute(text("SELECT id FROM clients WHERE token_hash = :h AND revoked_at IS NULL"),
+                              {"h": hash_token(token)})).first()
+    if row is None:
+        return None
+    await conn.execute(text("""
+        UPDATE clients SET last_seen_at = now()
+         WHERE id = :i AND (last_seen_at IS NULL OR last_seen_at < now() - interval '1 minute')
+    """), {"i": row[0]})
+    return await caller_for_client(conn, row[0])
+
+
 # ---- groups and projects ---------------------------------------------------
 
 async def list_groups(conn: AsyncConnection) -> list[dict]:

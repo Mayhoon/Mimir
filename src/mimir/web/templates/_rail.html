@@ -12,12 +12,13 @@
     <a href="/overview{{ '?project=' ~ project if project }}" class="{{ 'on' if active == 'overview' }}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>Overview</a>
     <a href="/entries{{ '?project=' ~ project if project }}" class="{{ 'on' if active == 'entries' }}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 4h10M3 8h10M3 12h6"/></svg>Entries</a>
     <a href="/commits{{ '?project=' ~ project if project and project != 'global' }}" class="{{ 'on' if active == 'commits' }}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="2.5"/><path d="M8 1v4.5M8 10.5V15"/></svg>Commits</a>
+    <a href="/krea{{ '?project=' ~ project if project and project != 'global' }}" class="{{ 'on' if active == 'krea' }}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M2 11l3.5-3.5L9 11l2-2 3 3"/><circle cx="10.5" cy="6" r="1"/></svg>Krea queue</a>
   </nav>
 
   <div class="sec">Projects <button type="button" title="New project" onclick="document.getElementById('new-project').showModal()">+</button></div>
   <nav class="nav">
     {% for p in projects %}
-    <a href="/{{ active if active in ('commits', 'overview') else ('projects/' ~ p.slug ~ '/' if active == 'settings' else '') ~ ('settings' if active == 'settings' else 'entries') }}{{ '' if active == 'settings' else '?project=' ~ p.slug }}" class="{{ 'on' if project == p.slug }}" title="{{ p.name }}">
+    <a href="/{{ active if active in ('commits', 'overview', 'krea') else ('projects/' ~ p.slug ~ '/' if active == 'settings' else '') ~ ('settings' if active == 'settings' else 'entries') }}{{ '' if active == 'settings' else '?project=' ~ p.slug }}" class="{{ 'on' if project == p.slug }}" title="{{ p.name }}">
       <span class="dot" style="background:{{ p.slug|hue }}"></span>{{ p.slug }}
       <span class="n">{{ p.open_requirements + p.open_reminders + p.active_decisions }}</span></a>
     {% else %}

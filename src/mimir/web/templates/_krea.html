@@ -1,0 +1,64 @@
+{% set w = q.worker %}
+<div class="card kq">
+  <div class="kqs">
+    <b>{{ 'Started' if q.running else 'Stopped' }}</b>
+    <span class="quiet">{% if q.running %}{% if q.stop_at %}<span title="{{ q.stop_at|date }}">for another {{ q.stops_in_minutes }} min</span>{% else %}until everything is drawn{% endif %}{% if q.changed_by %} · by {{ q.changed_by }}{% endif %}{% elif q.note %}{{ q.note }}{% elif q.changed_by %}by {{ q.changed_by }}, {{ q.changed_at|ago }}{{ ' ago' if q.changed_at|ago != 'now' }}{% endif %}</span>
+    <span class="quiet">{{ q.pictures_left }} picture{{ 's' if q.pictures_left != 1 }} left{% if q.minutes_left %}, about {% if q.minutes_left >= 90 %}{{ (q.minutes_left / 60)|round(1) }} h{% else %}{{ q.minutes_left }} min{% endif %}{% endif %}</span>
+  </div>
+  {% if q.running %}
+  <form method="post" action="/krea/stop" hx-boost="false"><input type="hidden" name="back" value="{{ project }}">
+    <button class="btn danger" title="Frees the graphics card within seconds. The picture being drawn goes back into the queue.">Stop</button></form>
+  {% else %}
+  <form method="post" action="/krea/start" hx-boost="false" id="kr-start" hx-preserve><input type="hidden" name="back" value="{{ project }}">
+    <select name="minutes" aria-label="For how long">
+      <option value="">until all is drawn</option><option value="30">for 30 minutes</option><option value="60">for 1 hour</option>
+      <option value="120">for 2 hours</option><option value="240">for 4 hours</option><option value="480">for 8 hours</option></select>
+    <button class="btn primary">Start</button></form>
+  {% endif %}
+</div>
+<div class="sem {{ ('down' if w.note else 'ok') if w.online else 'down' }}" style="padding:0 2px 14px">
+  <span class="pip"></span>
+  {% if w.online %}{{ w.host }}: {{ w.note or ('drawing' if q.running else 'ready') }}
+  {% elif w.seen_at %}The worker on {{ w.host }} was last seen {{ w.seen_at|ago }} ago. Nothing is drawn until it runs again.
+  {% else %}No worker has connected yet. Nothing is drawn until one runs on the PC: see the README, Krea queue.{% endif %}
+</div>
+
+{% if batches %}
+<table class="t">
+  <thead><tr><th>Batch</th><th>Project</th><th>Drawn</th><th>Waiting</th><th>Failed</th><th></th></tr></thead>
+  <tbody>
+  {% for b in batches %}
+    <tr>
+      <td>{{ b.batch }}{% if b.folder %}<br><span class="path">{{ b.folder }}</span>{% endif %}</td>
+      <td>{{ b.project }}</td><td>{{ b.done }} of {{ b.total - b.cancelled }}</td><td>{{ b.waiting }}</td><td>{{ b.failed }}</td>
+      <td class="kqb">
+        <form method="post" hx-boost="false"><input type="hidden" name="back" value="{{ project }}"><input type="hidden" name="project" value="{{ b.project }}"><input type="hidden" name="batch" value="{{ b.batch }}">
+          {% if b.failed or b.cancelled %}<button class="btn ghost sm" formaction="/krea/retry" title="Puts what failed or was cancelled back into the queue">Retry</button>{% endif %}
+          {% if b.waiting %}<button class="btn danger sm" formaction="/krea/cancel" title="Takes everything not drawn yet out of the queue">Cancel</button>{% endif %}</form></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% for title, rows in (('Next', open_jobs), ('Finished', closed_jobs)) if rows %}
+<div class="h" style="max-width:880px">{{ title }}</div>
+<table class="t">
+  <tbody>
+  {% for j in rows %}
+    <tr>
+      <td style="width:76px"><span class="flag {{ {'running': 'due_soon', 'failed': 'overdue'}.get(j.status, '') }}">{{ {'running': 'drawing', 'done': 'drawn'}.get(j.status, j.status) }}</span></td>
+      <td><b title="{{ j.short_id }}">{{ j.name }}</b> <span class="quiet">{{ j.project }} · {{ j.batch }} · {{ j.width }}×{{ j.height }}{{ ' · ' ~ j.count ~ ' pictures' if j.count > 1 }}{{ ' · first' if j.priority == 'high' }}{{ ' · ' ~ j.author if j.author }}</span>
+        <div class="kqp" title="{{ j.prompt }}">{{ j.prompt }}</div>
+        {% if j.error %}<div class="kqe">{{ j.error }}</div>{% endif %}
+        {% for f in j.files %}<div><span class="path">{{ f }}</span></div>{% endfor %}</td>
+      <td class="when">{% if j.finished_at %}{{ j.finished_at|ago }}{% endif %}</td>
+      <td class="kqb"><form method="post" hx-boost="false"><input type="hidden" name="back" value="{{ project }}"><input type="hidden" name="id" value="{{ j.id }}">
+        {% if j.status in ('queued', 'running') %}<button class="btn ghost sm" formaction="/krea/cancel">Cancel</button>
+        {% elif j.status != 'done' %}<button class="btn ghost sm" formaction="/krea/retry">Retry</button>{% endif %}</form></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endfor %}
+{% if not batches %}<p class="quiet">Nothing is queued. Add prompts below, or tell an agent to queue them.</p>{% endif %}

@@ -3,7 +3,8 @@
 The spec's 13 tools: get_briefing (also a resource), ask, search,
 get_entry, list_projects, recent_commits, and the create, update, status and
 link tools; plus create_project, so an agent in a new repository needs no
-web UI first (decided 10 Dec 2026). Commits arrive through the hook's
+web UI first (decided 10 Dec 2026), and the four krea_* tools for the picture
+queue. Commits arrive through the hook's
 POST /api/commits, not MCP.
 
 Tool descriptions cost context in every agent session, so each docstring says
@@ -19,11 +20,11 @@ from typing import Annotated, Literal
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_access_token
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from . import __version__, db
 from .auth import MimirTokenVerifier
-from .service import Caller, MimirError, admin, ask as ask_service, briefing, commits, entries
+from .service import Caller, MimirError, admin, ask as ask_service, briefing, commits, entries, krea
 from .snippet import INSTRUCTIONS
 
 Project = Annotated[str | None, Field(description="Project slug: the repository's folder name in lower case.")]
@@ -31,6 +32,14 @@ Tags = Annotated[list[str] | None, Field(description="Short topic tags.")]
 Paths = Annotated[list[str] | None, Field(description="Gitignore-style globs of the files this concerns, e.g. src/auth/**.")]
 Priority = Literal["low", "normal", "high"]
 Kind = Literal["change", "requirement", "reminder", "decision"]
+
+
+class KreaPrompt(BaseModel):
+    prompt: str = Field(description="What the picture shows. Krea ignores 'no ...': say what is there.")
+    name: str = Field(default="", description="Start of the file name, e.g. the block it is for.")
+    seed: int = 1
+    init_image: str | None = Field(default=None, description="Absolute path on the PC of a picture to start from. It must still exist when the job runs: no scratchpad.")
+    strength: float | None = Field(default=None, description="With init_image: 0 keeps it, 1 forgets it.")
 
 
 async def _caller() -> Caller:
@@ -229,5 +238,51 @@ def build_mcp(public_url: str | None = None) -> FastMCP:
     ) -> dict:
         """Link two entries, e.g. a change that implements a requirement."""
         return await _run(entries.link_entries, from_id, to_id, relation)
+
+    # ---- the Krea queue ----------------------------------------------------
+
+    @mcp.tool
+    async def krea_add(
+        batch: Annotated[str, Field(description="Short name for these prompts, e.g. 'block textures'.")],
+        prompts: Annotated[list[KreaPrompt], Field(description="At most 200 per call.")],
+        project: Project = None,
+        width: Annotated[int, Field(description="Multiple of 64.")] = 1024,
+        height: Annotated[int, Field(description="Multiple of 64.")] = 1024,
+        count: Annotated[int, Field(ge=1, le=8, description="Pictures per prompt, with following seeds.")] = 1,
+        pixel_lora: Annotated[bool, Field(description="Use the 16x16 pixel art icon model.")] = False,
+        priority: Annotated[Priority, Field(description="high is drawn before everything else.")] = "normal",
+    ) -> dict:
+        """Queue prompts for Krea, the picture generator on the owner's PC. They are drawn once the queue is started and the graphics card is free, about 35 s a picture; the pictures land in a folder on that PC, which krea_queue and the briefing name."""
+        return await _run(krea.add, project, batch, [p.model_dump() for p in prompts], width=width, height=height,
+                          count=count, pixel_lora=pixel_lora, priority=priority)
+
+    @mcp.tool
+    async def krea_queue(
+        project: Project = None,
+        batch: str | None = None,
+        status: list[Literal["queued", "running", "done", "failed", "cancelled"]] | None = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 20,
+    ) -> dict:
+        """The Krea queue: is it running, how much is left, the batches with their folders, and jobs with their files or errors."""
+        return await _run(krea.overview, project=project, batch=batch, status=status, limit=limit)
+
+    @mcp.tool
+    async def krea_switch(
+        action: Literal["start", "stop"],
+        minutes: Annotated[int | None, Field(ge=1, le=1440, description="With start: stop by itself after this long.")] = None,
+    ) -> dict:
+        """Start or stop drawing the Krea queue. It loads the owner's graphics card: start it only when the owner said so. Stop takes effect within seconds and loses nothing. It stops by itself when the queue is empty."""
+        if action == "start":
+            return await _run(krea.start, minutes)
+        return await _run(krea.stop)
+
+    @mcp.tool
+    async def krea_cancel(
+        ids: Annotated[list[str] | None, Field(description="Job ids or short ids.")] = None,
+        project: Project = None,
+        batch: Annotated[str | None, Field(description="With project: every job of this batch that is not drawn yet.")] = None,
+    ) -> dict:
+        """Take jobs you added out of the Krea queue."""
+        return await _run(krea.cancel, ids=ids, project=project, batch=batch)
 
     return mcp

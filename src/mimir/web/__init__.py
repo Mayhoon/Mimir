@@ -33,7 +33,7 @@ from sqlalchemy import text
 
 from .. import db, embeddings
 from ..config import Settings
-from ..service import Caller, MimirError, admin, commits, entries, retention
+from ..service import Caller, MimirError, admin, commits, entries, krea, retention
 from ..service.model import KINDS, STATUSES
 from ..snippet import agent_snippet, hook_setup
 
@@ -703,6 +703,102 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
                 return JSONResponse({"error": "invalid_argument", "message": "body is not valid JSON"}, 400)
         return JSONResponse(result)
 
+    # ---- the Krea queue ----------------------------------------------------
+
+    async def krea_context(conn, caller: Caller, project: str) -> dict:
+        only = project or None
+        return {"q": await krea.state(conn, caller), "project": project,
+                "batches": await krea.batches(conn, caller, project=only),
+                "open_jobs": await krea.jobs(conn, caller, project=only, status=["running", "queued"], limit=25),
+                "closed_jobs": await krea.jobs(conn, caller, project=only, status=["done", "failed"], limit=25)}
+
+    def krea_project(request: Request) -> str:
+        project = request.query_params.get("project", "")
+        return "" if project == "global" else project
+
+    async def krea_page(request: Request, error: str | None = None, draft: dict | None = None, project: str | None = None):
+        caller = await current(request)
+        if caller is None:
+            return to_login(request)
+        project = krea_project(request) if project is None else project
+        async with db.engine().connect() as conn:
+            try:
+                ctx = await page_context(conn, caller, request)
+                ctx.update(await krea_context(conn, caller, project), error=error, draft=draft or {})
+            except MimirError as e:
+                return PlainTextResponse(e.message, e.http_status)
+        return templates.TemplateResponse(request, "krea.html", ctx)
+
+    async def krea_live(request: Request):
+        """The part of the page that refreshes itself."""
+        caller = await current(request)
+        if caller is None:
+            return to_login(request)
+        async with db.engine().connect() as conn:
+            try:
+                ctx = await krea_context(conn, caller, krea_project(request))
+            except MimirError as e:
+                return PlainTextResponse(e.message, e.http_status)
+        return templates.TemplateResponse(request, "_krea.html", ctx)
+
+    async def krea_action(request: Request):
+        caller = await current(request)
+        if caller is None:
+            return to_login(request)
+        form = await request.form()
+        f = {k: str(v) for k, v in form.items()}
+        back = f.get("back", "")
+        action = request.path_params["action"]
+        try:
+            async with db.engine().begin() as conn:
+                if action == "start":
+                    await krea.start(conn, caller, f.get("minutes") or None)
+                elif action == "stop":
+                    await krea.stop(conn, caller)
+                elif action in ("cancel", "retry"):
+                    await getattr(krea, action)(conn, caller, ids=[f["id"]] if f.get("id") else None,
+                                                project=f.get("project"), batch=f.get("batch"))
+                elif action == "add":
+                    width, _, height = f.get("size", "").partition("x")
+                    await krea.add(conn, caller, f.get("project"), f.get("batch", ""),
+                                   [{"prompt": p} for p in f.get("prompts", "").splitlines() if p.strip()],
+                                   width=width, height=height, count=f.get("count", 1),
+                                   pixel_lora="pixel_lora" in f, priority=f.get("priority", "normal"))
+                else:
+                    return PlainTextResponse("not found", 404)
+        except MimirError as e:
+            # Shown on the page, with what was typed still in the form.
+            return await krea_page(request, e.message, f if action == "add" else None, back)
+        return RedirectResponse(f"/krea?{urlencode({'project': back})}" if back else "/krea", 303)
+
+    async def api_krea(request: Request):
+        """What the worker on the PC calls (mimir.krea_worker): next, beat,
+        finish. Bearer token, no session, like the commit hook."""
+        auth = request.headers.get("authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        try:
+            data = json.loads(await request.body() or b"{}")
+            async with db.engine().begin() as conn:
+                caller = await admin.caller_by_token(conn, token)
+                if caller is None:
+                    return JSONResponse({"error": "forbidden", "message": "no valid bearer token"}, 401)
+                call = request.path_params["call"]
+                if call == "next":
+                    out = await krea.next_job(conn, caller, data.get("host", ""), claim=bool(data.get("claim")),
+                                              note=data.get("note", ""))
+                elif call == "beat":
+                    out = await krea.beat(conn, caller, data["id"], data["attempt"])
+                elif call == "finish":
+                    out = await krea.finish(conn, caller, data["id"], data["attempt"], data["status"],
+                                            files=data.get("files"), error=data.get("error"), seconds=data.get("seconds"))
+                else:
+                    return JSONResponse({"error": "not_found", "message": "next, beat or finish"}, 404)
+        except MimirError as e:
+            return JSONResponse(e.to_dict(), e.http_status)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return JSONResponse({"error": "invalid_argument", "message": "bad request body"}, 400)
+        return JSONResponse(out)
+
     async def hook_script(request: Request):
         # Served with LF endings whatever the checkout did to them: sh would
         # choke on a carriage return.
@@ -778,6 +874,10 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
             Route("/projects", project_create, methods=["POST"]),
             Route("/preview", preview, methods=["POST"]),
             Route("/api/commits", api_commits, methods=["POST"]),
+            Route("/api/krea/{call:str}", api_krea, methods=["POST"]),
+            Route("/krea", krea_page),
+            Route("/krea/live", krea_live),
+            Route("/krea/{action:str}", krea_action, methods=["POST"]),
             Route("/hooks/pre-push", hook_script),
             Route("/commits", commits_page),
             Route("/entries/{id}/commits", entry_link_commit, methods=["POST"]),

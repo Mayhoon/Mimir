@@ -253,6 +253,15 @@ table.t tr.revoked td{color:var(--text-3)}
 pre.snippet{font:12px/1.6 var(--mono);background:var(--bg);border:1px solid var(--line-2);border-radius:6px;padding:10px 12px;overflow:auto;margin:8px 0 0;white-space:pre-wrap}
 .checks{display:flex;gap:14px} .checks label{display:flex;gap:6px;align-items:center;color:var(--text-2)}
 
+/* ---- krea queue ---- */
+.kq{display:flex;align-items:center;gap:16px;margin-bottom:10px;flex-wrap:wrap}
+.kqs{flex:1;display:flex;flex-direction:column;min-width:200px} .kqs b{font-size:15px;font-weight:600} .kqs .quiet{margin:0}
+.kq form{display:flex;gap:8px;align-items:center} .kq select{width:auto;height:28px;padding:0 24px 0 9px}
+.kqp{color:var(--text-2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.kqe{color:var(--danger);font-size:12px;overflow-wrap:anywhere}
+.kqb{text-align:right;white-space:nowrap}
+@media (max-width:600px){ .page:has(#krea-live){padding:16px} #krea-live table.t :is(td,th){padding-left:5px;padding-right:5px} }
+
 /* ---- login ---- */
 .login{display:grid;place-items:center;height:100vh;background:radial-gradient(1200px 600px at 50% -10%,#f5a52412,transparent 60%),var(--bg)}
 .login .box{width:min(380px,92vw);padding:28px;border:1px solid var(--line);border-radius:14px;background:var(--surface);box-shadow:0 30px 80px #0008}

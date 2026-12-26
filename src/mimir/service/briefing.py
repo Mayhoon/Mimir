@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from .entries import COLS, FROM, PRIORITY_ORDER, _default_project, _visibility, attention_flags, \
     resolve_project, search, short_id
 from .commits import trigger_details
+from .krea import briefing_lines
 from .errors import InvalidArgument
 from .model import Caller
 
@@ -246,6 +247,7 @@ async def get_briefing(
         f"{BODY_CHARS} characters: get_entry(id) has the full text, links and commits.",
         search_line,
     ]
+    header += await briefing_lines(conn, caller, proj["slug"], since_days)
     if not any(p.items for p in parts):
         header.append("\nNothing is recorded for this project yet. Record decisions, requirements and "
                       "reminders as they come up, and record_change when you finish.")
