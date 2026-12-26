@@ -252,7 +252,7 @@ def build_mcp(public_url: str | None = None) -> FastMCP:
         pixel_lora: Annotated[bool, Field(description="Use the 16x16 pixel art icon model.")] = False,
         priority: Annotated[Priority, Field(description="high is drawn before everything else.")] = "normal",
     ) -> dict:
-        """Queue prompts for Krea, the picture generator on the owner's PC. They are drawn once the queue is started and the graphics card is free, about 35 s a picture; the pictures land in a folder on that PC, which krea_queue and the briefing name."""
+        """Queue prompts for Krea, the picture generator on the owner's PC. They are drawn once the queue is started and the graphics card is free, about 35 s a picture; the pictures land in a folder on that PC, which krea_queue and the briefing name. How to prompt it, or draw without the queue: get_briefing with a task that names Krea."""
         return await _run(krea.add, project, batch, [p.model_dump() for p in prompts], width=width, height=height,
                           count=count, pixel_lora=pixel_lora, priority=priority)
 

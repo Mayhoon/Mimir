@@ -146,6 +146,29 @@ async def test_budget(conn, world, shop):
     assert "x" * 300 + "…" in big   # bodies are cut to 300 characters
 
 
+async def test_guides(conn, world):
+    a = world["agent-a"]["caller"]
+    await admin.create_project(conn, ROOT_CALLER, "guided", "Guided")
+    long = "Start here. " + "z" * 1500 + " THE END"
+    mk = lambda **kw: entries.create_entry(conn, a, "decision", use_default_project=False, **kw)
+    await mk(title="How to draw", body=long, project=None, tags=["guide", "krea", "picture"])
+    await mk(title="Only tagged alike", body="q" * 900, project="guided", tags=["krea"])
+    brief = lambda task, **kw: briefing.get_briefing(conn, a, "guided", task=task, **kw)
+
+    b = await brief("Make a Picture, with KREA.")
+    assert b.count("THE END") == 1 and "# Guide for this task: How to draw" in b
+    assert b.index("THE END") < b.index("## Rules")
+    assert "How to draw · global (listed above)" in section(b, "Rules")
+    assert "q" * 301 not in b                       # an ordinary rule stays cut
+    # It costs the rest of the briefing nothing.
+    small = await brief("krea", budget=1000)
+    assert "THE END" in small and "Only tagged alike" in section(small, "Rules")
+    # Not named, or only inside another word: an excerpt like any rule.
+    for task in ("Fix the login", "Fix the picturesque kreatin page", "Write a guide", None):
+        b = await brief(task)
+        assert "THE END" not in b and "How to draw" in section(b, "Rules")
+
+
 async def test_snooze_rules(conn, world):
     a = world["agent-a"]["caller"]
     r = await entries.create_entry(conn, a, "reminder", title="Snooze me", use_default_project=False)

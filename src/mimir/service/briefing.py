@@ -6,6 +6,7 @@ edits files, or in the next briefing after a commit touched a watched path.
 
 The answer is built in the spec's order, with triggered entries above all:
 
+    -. Guides      how-to decisions the task calls for, whole (see GUIDE_TAG)
     0. Triggered   open reminders/requirements a reported commit touched, with the commit and file
     1. Rules       active decisions of the project and its group's global ones
     2. Requirements  open and in progress, by priority, then due date
@@ -15,7 +16,8 @@ The answer is built in the spec's order, with triggered entries above all:
     6. Task matches   top 5 search hits for `task` not listed above
 
 It is plain text on purpose: it goes straight into an agent's context, and
-the budget (8,000 characters by default) is counted in characters.
+the budget (8,000 characters by default) is counted in characters. Guides
+come on top of it: cut short, they would send the agent looking by hand.
 """
 
 from __future__ import annotations
@@ -39,6 +41,10 @@ DEFAULT_BUDGET = 8000
 BODY_CHARS = 300
 TASK_MATCHES = 5
 PATH_MATCHES = 15
+# A decision with this tag is a how-to. Its other tags are the words that call
+# for it: a task that names one gets the whole text, not the first 300 characters.
+GUIDE_TAG = "guide"
+GUIDE_CHARS = 8000        # all guides of one briefing together
 _DRIVE = re.compile(r"^[A-Za-z]:/")
 
 
@@ -102,6 +108,20 @@ def path_candidates(path: str) -> list[str]:
         parts = [x for x in _DRIVE.sub("", p).split("/") if x]
         return ["/".join(parts[i:]) for i in range(len(parts))]
     return [p] if p else []
+
+
+def wanted_guides(decisions, task: str | None) -> list:
+    """The guides whose tags the task names, as whole words in any case."""
+    def named(tag: str) -> bool:
+        return re.search(rf"(?<!\w){re.escape(tag)}(?!\w)", task or "", re.IGNORECASE) is not None
+
+    out, left = [], GUIDE_CHARS
+    for r in decisions:
+        tags = {t.lower() for t in r["tags"] or []}
+        if GUIDE_TAG in tags and any(named(t) for t in tags - {GUIDE_TAG}) and len(r["body"] or "") <= left:
+            out.append(r)
+            left -= len(r["body"] or "")
+    return out
 
 
 def _meta(row, now: datetime, *, kind: bool = False) -> list[str]:
@@ -181,7 +201,12 @@ async def get_briefing(
             i.note = f"commit {t['sha'][:10]} touched {t['trigger_path']}" + (f" (\"{subject}\")" if subject else "")
     parts = [Part("Triggered by a commit", trig_items)]
 
-    parts.append(Part("Rules", take(sorted(by_kind["decision"], key=lambda r: (prio(r), -r["updated_at"].timestamp())))))
+    rules = sorted(by_kind["decision"], key=lambda r: (prio(r), -r["updated_at"].timestamp()))
+    guides = wanted_guides(rules, task)
+    rule_items = take(rules)
+    for i in rule_items:
+        i.seen_above = any(i.id == g["id"] for g in guides)
+    parts.append(Part("Rules", rule_items))
 
     parts.append(Part("Open requirements", take(sorted(
         (r for r in by_kind["requirement"] if r["id"] not in trig_ids), key=lambda r: (prio(r), due(r))))))
@@ -251,6 +276,12 @@ async def get_briefing(
     if not any(p.items for p in parts):
         header.append("\nNothing is recorded for this project yet. Record decisions, requirements and "
                       "reminders as they come up, and record_change when you finish.")
+    if guides:
+        whole = "\n" + "".join(
+            f"# Guide for this task: {g['title']} [{short_id(g['id'])}]\n\n{(g['body'] or '').strip()}\n\n"
+            for g in guides) + "# Entries"
+        header.append(whole)
+        budget += len(whole) + 1
     return _fit(header, parts, budget)
 
 

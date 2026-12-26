@@ -291,6 +291,12 @@ Every part first gets a few titles, then the rest of its titles, then bodies
 (cut to 300 characters) while the budget lasts. A long list of rules cannot
 crowd out due reminders, and a part that overflows says how many more it has.
 
+**Guides** come first and whole, on top of the 8,000 characters. A guide is a
+decision tagged `guide`; its other tags are the words that call for it. The
+global one for Krea is tagged `guide, krea, picture, pictures, image, images`,
+so any task naming one of these gets the complete how-to. To change what
+agents are told, edit that entry; no deployment is needed.
+
 Paths are matched with gitignore-style globs. Pass repo-relative paths;
 absolute ones are matched by their trailing parts. The same briefing is the
 MCP resource `mimir://projects/{slug}/briefing`.
