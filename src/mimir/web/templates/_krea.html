@@ -5,6 +5,7 @@
     <span class="quiet">{% if q.running %}{% if q.stop_at %}<span title="{{ q.stop_at|date }}">for another {{ q.stops_in_minutes }} min</span>{% else %}until everything is drawn{% endif %}{% if q.changed_by %} · by {{ q.changed_by }}{% endif %}{% elif q.note %}{{ q.note }}{% elif q.changed_by %}by {{ q.changed_by }}, {{ q.changed_at|ago }}{{ ' ago' if q.changed_at|ago != 'now' }}{% endif %}</span>
     <span class="quiet">{{ q.pictures_left }} picture{{ 's' if q.pictures_left != 1 }} left{% if q.minutes_left %}, about {% if q.minutes_left >= 90 %}{{ (q.minutes_left / 60)|round(1) }} h{% else %}{{ q.minutes_left }} min{% endif %}{% endif %}</span>
   </div>
+  <a class="btn" href="mimir-krea:{{ project }}" title="Opens the folder with the pictures on the PC that draws. The browser asks the first time.">Open folder</a>
   {% if q.running %}
   <form method="post" action="/krea/stop" hx-boost="false"><input type="hidden" name="back" value="{{ project }}">
     <button class="btn danger" title="Frees the graphics card within seconds. The picture being drawn goes back into the queue.">Stop</button></form>
@@ -33,6 +34,7 @@
       <td>{{ b.project }}</td><td>{{ b.done }} of {{ b.total - b.cancelled }}</td><td>{{ b.waiting }}</td><td>{{ b.failed }}</td>
       <td class="kqb">
         <form method="post" hx-boost="false"><input type="hidden" name="back" value="{{ project }}"><input type="hidden" name="project" value="{{ b.project }}"><input type="hidden" name="batch" value="{{ b.batch }}">
+          {% if b.folder %}<a class="btn ghost sm" href="mimir-krea:{{ b.project }}/{{ b.batch|urlencode }}" title="Opens this batch's folder on the PC that draws. The browser asks the first time.">Open folder</a>{% endif %}
           {% if b.failed or b.cancelled %}<button class="btn ghost sm" formaction="/krea/retry" title="Puts what failed or was cancelled back into the queue">Retry</button>{% endif %}
           {% if b.waiting %}<button class="btn danger sm" formaction="/krea/cancel" title="Takes everything not drawn yet out of the queue">Cancel</button>{% endif %}</form></td>
     </tr>

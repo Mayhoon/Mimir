@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from conftest import ADMIN_TOKEN
 from mimir import db, krea_worker
-from mimir.krea_worker import Worker, safe
+from mimir.krea_worker import Worker, linked_folder, safe
 from mimir.service import Forbidden, InvalidArgument, NotFound, admin, briefing, krea
 from test_http import _data, server  # noqa: F401  (the module-scoped server fixture)
 
@@ -179,6 +179,22 @@ async def test_the_page(server, engine, world):
         assert "0 pictures left" in r.text
 
 
+async def test_the_page_opens_folders(server, engine, world):
+    a = world["agent-a"]["caller"]
+    async with engine.begin() as c:
+        await krea.add(c, a, "webshop", "Oak & Co", P)
+        await krea.add(c, a, "webshop", "not drawn", P)
+        await krea.start(c, a)
+        j = (await krea.next_job(c, a, "pc", claim=True))["job"]
+        await krea.finish(c, a, j["id"], j["attempts"], "done", files=["C:/q/webshop/oak-co/x.png"], seconds=1)
+    with httpx.Client(base_url=server, follow_redirects=True) as c:
+        c.post("/login", data={"token": ADMIN_TOKEN})
+        page = c.get("/krea?project=webshop").text
+        assert 'href="mimir-krea:webshop"' in page and 'href="mimir-krea:webshop/Oak%20%26%20Co"' in page
+        assert "mimir-krea:webshop/not" not in page         # there is no folder yet
+        assert 'href="mimir-krea:"' in c.get("/krea").text
+
+
 def test_the_api_needs_a_token(server):
     with httpx.Client(base_url=f"{server}/api/krea") as c:
         assert c.post("/next", json={}).status_code == 401
@@ -192,6 +208,17 @@ def test_the_api_needs_a_token(server):
 def test_names_are_plain_names():
     assert safe("../../Windows/x y") == "windows-x-y"
     assert safe("CON") == "con_" and safe("...") == "x"
+
+
+def test_a_link_opens_only_folders_of_the_queue(tmp_path):
+    out = tmp_path / "queue"
+    batch = out / "webshop" / "oak-co"
+    batch.mkdir(parents=True)
+    (tmp_path / "x").mkdir()
+    for link, folder in (("webshop/Oak%20%26%20Co", batch), ("webshop/oak/co", batch), ("webshop", out / "webshop"),
+                         ("//webshop/", out / "webshop"), ("webshop/not drawn", out / "webshop"), ("", out), ("nothing/oak-co", out),
+                         ("../x", out), ("..%2Fx", out), ("..\\x", out), ("C:/Windows", out), ("webshop/../../x", out / "webshop")):
+        assert linked_folder("mimir-krea:" + link, out) == folder, link
 
 
 @pytest.fixture

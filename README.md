@@ -141,6 +141,12 @@ prompt cannot name a place to write to, so an agent copies what it wants into
 its repository. Logs are beside them, in `queue/worker.log` and `queue/logs`.
 While it draws, the PC does not fall asleep.
 
+**Open folder** on the page opens the pictures' folder in Explorer, for the
+project shown or for one batch. A browser cannot do that itself, so the worker
+registers `mimir-krea:` links for your Windows user each time it starts. The
+button works only in a browser on that PC, and the browser asks before the
+first time. Such a link can open the queue's folders and nothing else.
+
 To have it ready after every sign-in, put a shortcut to
 `.venv\Scripts\pythonw.exe -m mimir.krea_worker` into the Startup folder
 (`shell:startup`).

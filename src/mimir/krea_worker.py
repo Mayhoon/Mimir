@@ -15,6 +15,10 @@ Settings, from the environment or from <krea>/queue/worker.json
 Pictures go to <krea>/queue/<project>/<batch>/<name>_<id>_<nn>.png and
 nowhere else: a prompt cannot name a place to write to. Windows only, like
 the generator's build.
+
+A browser cannot open a folder. So the worker tells Windows that it opens
+mimir-krea: links, and "Open folder" on the Krea page is such a link:
+mimir-krea:<project>/<batch>. It can only open folders of the queue.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 import certifi
 import httpx
@@ -55,12 +60,35 @@ def _others_draw() -> bool:
 NO_WINDOW = 0x08000000 | 0x00004000     # CREATE_NO_WINDOW, BELOW_NORMAL_PRIORITY_CLASS
 RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)$")
 PICTURES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+LINK = "mimir-krea"
 
 
 def safe(name: str) -> str:
     """A name that is one plain folder or file name, whatever was asked for."""
     s = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-")[:60] or "x"
     return s + "_" if RESERVED.match(s) else s
+
+
+def linked_folder(link: str, out: Path) -> Path:
+    """The folder a mimir-krea: link means, or the nearest one above it that
+    exists. Any web page can use such a link, so it never leaves the queue."""
+    folder = out
+    for part in unquote(link.partition(":")[2]).strip("/").split("/", 1):
+        if not part or not (folder / safe(part)).is_dir():
+            break
+        folder /= safe(part)
+    return folder
+
+
+def register_link() -> None:
+    """Have Windows hand mimir-krea: links to this program, for this user only."""
+    import winreg
+    python = Path(sys.executable).with_name("pythonw.exe")      # no console window
+    key = rf"Software\Classes\{LINK}"
+    for sub, name, value in (("", "", "Mimir Krea folder"), ("", "URL Protocol", ""),
+                             (r"\shell\open\command", "", f'"{python}" -m mimir.krea_worker "%1"')):
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key + sub) as k:
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, value)
 
 
 def _output(*cmd: str) -> str:
@@ -258,6 +286,9 @@ def main() -> None:
         raise SystemExit(f"no Krea in {krea}; set KREA to its folder")
     out = krea / "queue"
     out.mkdir(exist_ok=True)
+    if len(sys.argv) > 1 and sys.argv[1].lower().startswith(LINK + ":"):
+        os.startfile(linked_folder(sys.argv[1], out))
+        return
     file = out / "worker.json"
     saved = json.loads(file.read_text("utf-8")) if file.is_file() else {}
     url = os.environ.get("MIMIR_URL") or saved.get("url")
@@ -271,6 +302,10 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", handlers=handlers)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     lock = only_one(out)
+    try:
+        register_link()
+    except OSError as e:
+        log.warning("Open folder will not work on the Krea page: %s", e)
     log.info("ready, asking %s", url)
     try:
         Worker(url, token, krea).run()
