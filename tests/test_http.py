@@ -37,10 +37,13 @@ def run_server(env):
     """Start the real server on a free port with env(port) on top of ours;
     yields its base URL on localhost."""
     port = _free_port()
+    # A file, not a pipe: nobody reads while the tests run, and a full pipe
+    # stops the server in the middle of a request.
+    said = tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace")
     proc = subprocess.Popen(
         [sys.executable, "-m", "mimir.cli", "serve", "--port", str(port)], cwd=ROOT,
         env={**os.environ, **env(port)},
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        stdout=said, stderr=subprocess.STDOUT,
     )
     base = f"http://localhost:{port}"
     for _ in range(100):
@@ -51,10 +54,13 @@ def run_server(env):
             time.sleep(0.2)
     else:
         proc.kill()
-        raise RuntimeError("server did not start:\n" + proc.stdout.read())
+        proc.wait(10)
+        said.seek(0)
+        raise RuntimeError("server did not start:\n" + said.read())
     yield base
     proc.terminate()
     proc.wait(10)
+    said.close()
 
 
 def _data(result):

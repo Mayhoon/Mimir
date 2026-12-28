@@ -63,3 +63,19 @@ document.addEventListener("click", async (e) => {
     prev.innerHTML = r.ok ? await r.text() : "<p>Preview failed.</p>";
   }
 });
+
+// The Krea page replaces its lists every few seconds. Prompts opened to be read
+// stay open, and while text in there is marked, to copy it, nothing is replaced.
+window.kreaOpen = window.kreaOpen || new Set();
+document.addEventListener("toggle", (e) => {
+  const id = e.target.dataset && e.target.dataset.keep;
+  if (id) e.target.open ? window.kreaOpen.add(id) : window.kreaOpen.delete(id);
+}, true);
+document.addEventListener("htmx:beforeSwap", (e) => {
+  const mark = window.getSelection();
+  if (e.target.id === "krea-live" && !mark.isCollapsed && e.target.contains(mark.anchorNode)) e.detail.shouldSwap = false;
+});
+document.addEventListener("htmx:afterSwap", (e) => {
+  if (e.target.id !== "krea-live") return;
+  e.target.querySelectorAll("details[data-keep]").forEach((d) => { d.open = window.kreaOpen.has(d.dataset.keep); });
+});

@@ -16,6 +16,7 @@ import difflib
 import json
 from datetime import datetime, timezone
 from ipaddress import ip_address
+from itertools import groupby
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -705,26 +706,48 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
 
     # ---- the Krea queue ----------------------------------------------------
 
-    async def krea_context(conn, caller: Caller, project: str) -> dict:
-        only = project or None
-        return {"q": await krea.state(conn, caller), "project": project,
-                "batches": await krea.batches(conn, caller, project=only),
-                "open_jobs": await krea.jobs(conn, caller, project=only, status=["running", "queued"], limit=25),
-                "closed_jobs": await krea.jobs(conn, caller, project=only, status=["done", "failed"], limit=25)}
+    def krea_groups(jobs: list[dict]) -> list[dict]:
+        """Neighbours of one batch under one heading: they share the folder,
+        and a batch can be 200 prompts long. The order stays as it is."""
+        out = []
+        for (project, batch), some in groupby(jobs, key=lambda j: (j["project"], j["batch"])):
+            some = [{**j, "pictures": krea.pictures(j)} for j in some]
+            # A finished job's folder is where it lies, not where the next would go.
+            out.append({"project": project, "batch": batch, "folder": some[0]["folder"], "jobs": some})
+        return out
 
-    def krea_project(request: Request) -> str:
-        project = request.query_params.get("project", "")
-        return "" if project == "global" else project
+    async def krea_context(conn, caller: Caller, view: dict) -> dict:
+        project, batch = view["project"], view["batch"]
+        only = {"project": project or None, "batch": batch or None}
+        waiting = await krea.jobs(conn, caller, **only, status=["queued"], limit=500 if view["all"] or batch else 50)
+        finished = await krea.jobs(conn, caller, **only, status=["done", "failed"] + (["cancelled"] if batch else []),
+                                   limit=500 if batch else 25)
+        # Whatever is filtered: this is what everything else waits for.
+        now = await krea.jobs(conn, caller, status=["running"], limit=1)
+        return {**view, "q": await krea.state(conn, caller),
+                "batches": await krea.batches(conn, caller, project=project or None),
+                "now": [{**j, "pictures": krea.pictures(j)} for j in now],
+                "waiting": krea_groups(waiting), "waiting_shown": len(waiting),
+                "waiting_total": await krea.count(conn, caller, **only, status=["queued"]),
+                "finished": krea_groups(finished)}
 
-    async def krea_page(request: Request, error: str | None = None, draft: dict | None = None, project: str | None = None):
+    def krea_view(project: str, batch: str = "", all_: str = "") -> dict:
+        """What the page is narrowed to. A batch's name belongs to a project."""
+        project = "" if project == "global" else project
+        return {"project": project, "batch": batch if project else "", "all": bool(all_)}
+
+    def krea_asked(request: Request) -> dict:
+        q = request.query_params
+        return krea_view(q.get("project", ""), q.get("batch", ""), q.get("all", ""))
+
+    async def krea_page(request: Request, error: str | None = None, draft: dict | None = None, view: dict | None = None):
         caller = await current(request)
         if caller is None:
             return to_login(request)
-        project = krea_project(request) if project is None else project
         async with db.engine().connect() as conn:
             try:
                 ctx = await page_context(conn, caller, request)
-                ctx.update(await krea_context(conn, caller, project), error=error, draft=draft or {})
+                ctx.update(await krea_context(conn, caller, view or krea_asked(request)), error=error, draft=draft or {})
             except MimirError as e:
                 return PlainTextResponse(e.message, e.http_status)
         return templates.TemplateResponse(request, "krea.html", ctx)
@@ -736,7 +759,7 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
             return to_login(request)
         async with db.engine().connect() as conn:
             try:
-                ctx = await krea_context(conn, caller, krea_project(request))
+                ctx = await krea_context(conn, caller, krea_asked(request))
             except MimirError as e:
                 return PlainTextResponse(e.message, e.http_status)
         return templates.TemplateResponse(request, "_krea.html", ctx)
@@ -747,7 +770,7 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
             return to_login(request)
         form = await request.form()
         f = {k: str(v) for k, v in form.items()}
-        back = f.get("back", "")
+        back = krea_view(f.get("back", ""), f.get("back_batch", ""))
         action = request.path_params["action"]
         try:
             async with db.engine().begin() as conn:
@@ -769,7 +792,8 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
         except MimirError as e:
             # Shown on the page, with what was typed still in the form.
             return await krea_page(request, e.message, f if action == "add" else None, back)
-        return RedirectResponse(f"/krea?{urlencode({'project': back})}" if back else "/krea", 303)
+        where = urlencode({k: back[k] for k in ("project", "batch") if back[k]})
+        return RedirectResponse(f"/krea?{where}" if where else "/krea", 303)
 
     async def api_krea(request: Request):
         """What the worker on the PC calls (mimir.krea_worker): next, beat,
@@ -785,12 +809,13 @@ def build_web(settings: Settings, allowed_hosts: list[str]) -> Starlette:
                 call = request.path_params["call"]
                 if call == "next":
                     out = await krea.next_job(conn, caller, data.get("host", ""), claim=bool(data.get("claim")),
-                                              note=data.get("note", ""))
+                                              note=data.get("note", ""), out=data.get("out", ""))
                 elif call == "beat":
-                    out = await krea.beat(conn, caller, data["id"], data["attempt"])
+                    out = await krea.beat(conn, caller, data["id"], data["attempt"], data.get("progress"))
                 elif call == "finish":
                     out = await krea.finish(conn, caller, data["id"], data["attempt"], data["status"],
-                                            files=data.get("files"), error=data.get("error"), seconds=data.get("seconds"))
+                                            files=data.get("files"), error=data.get("error"), seconds=data.get("seconds"),
+                                            progress=data.get("progress"))
                 else:
                     return JSONResponse({"error": "not_found", "message": "next, beat or finish"}, 404)
         except MimirError as e:

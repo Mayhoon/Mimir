@@ -115,6 +115,12 @@ queue** page; either starts and stops the drawing.
   minutes, so it does not step between the pictures of a series. The page says
   what it waits for. It does not notice a game started while it draws: that
   picture is finished first, or press Stop.
+- **The page shows** what is being drawn with each picture's step, then the
+  queue in drawing order: place, about how long until it is its turn, prompt,
+  settings and the folder it goes to. Click a prompt for its full text, its
+  file names and what Krea said about each picture; click a batch to see only
+  that one, cancelled prompts included. Places count over all projects, since
+  there is one graphics card.
 - Three failures in a row stop the queue. *Retry* puts failed and cancelled
   prompts back.
 - Agents cancel only what they added themselves; the page can cancel anything.
@@ -258,7 +264,7 @@ The screens:
 | Entries | Filter by kind, state, tag and path (a file path or glob); sort by update, creation, priority or due date; hybrid search |
 | Entry detail | Edit with preview, status, links by short id, commits and suggested commits; click a history row for its diff and *Restore* |
 | Commits | Pushed commits per project, and suggested links to approve or dismiss |
-| Krea queue | Start and stop, what the worker is doing, batches with their folders, add, cancel and retry prompts |
+| Krea queue | Start and stop, what is being drawn and how far each picture is, the queue in order with prompts and folders, finished pictures, batches, add, cancel and retry prompts |
 | Clients & tokens | Create (shown once), scopes, default project, revoke, last use |
 | Project settings | Name and description, commit hook setup, agent snippet, search status, retention, trash |
 

@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from conftest import ADMIN_TOKEN
 from mimir import db, krea_worker
-from mimir.krea_worker import Worker, linked_folder, safe
+from mimir.krea_worker import Worker, linked_folder, read_progress, safe
 from mimir.service import Forbidden, InvalidArgument, NotFound, admin, briefing, krea
 from test_http import _data, server  # noqa: F401  (the module-scoped server fixture)
 
@@ -26,7 +26,7 @@ async def empty_queue(engine):
     async with engine.begin() as c:
         await c.execute(text("DELETE FROM krea_jobs"))
         await c.execute(text("""UPDATE krea_queue SET running = false, stop_at = NULL, note = '', changed_by = NULL,
-                                worker_host = NULL, worker_note = '', worker_seen_at = NULL"""))
+                                worker_host = NULL, worker_note = '', worker_out = NULL, worker_seen_at = NULL"""))
 
 
 async def _admin(conn):
@@ -43,7 +43,7 @@ async def test_nothing_is_given_out_until_started(conn, world):
     # A worker that finds the card in use only reports so.
     assert (await krea.next_job(conn, a, "pc", claim=False, note="waiting"))["job"] is None
     assert (await krea.state(conn, a))["worker"] | {"seen_at": None} == {
-        "online": True, "host": "pc", "note": "waiting", "seen_at": None}
+        "online": True, "host": "pc", "note": "waiting", "seen_at": None, "out": None}
     job = (await krea.next_job(conn, a, "pc", claim=True))["job"]
     assert job["prompt"] == "a mossy stone" and job["status"] == "running"
     assert (await krea.next_job(conn, a, "pc2", claim=True))["job"] is None      # one at a time
@@ -68,6 +68,64 @@ async def test_order_and_the_queue_stops_when_empty(conn, world):
     assert (await krea.next_job(conn, a, "pc", claim=True))["job"] is None
     text_ = await briefing.get_briefing(conn, a, "webshop")
     assert 'Krea batch "b": 2 drawn, 1 waiting · C:/q' in text_
+
+
+async def test_place_folder_and_time_are_known_before_drawing(conn, world):
+    a = world["agent-a"]["caller"]
+    made = await krea.add(conn, a, "webshop", "Oak & Co", [{"prompt": "1"}, {"prompt": "2"}], count=2)
+    assert made["folder"] is None                       # no worker yet: nobody knows where it draws
+    await krea.next_job(conn, a, "pc", claim=False, out="C:/q")
+    await krea.next_job(conn, a, "pc", claim=False)     # a worker that does not say changes nothing
+    first = await krea.add(conn, a, "mimir", "b", [{"prompt": "0"}], priority="high")
+    assert first["folder"] == "C:/q/mimir/b"
+    jobs = await krea.jobs(conn, a)
+    assert [(j["prompt"], j["position"]) for j in jobs] == [("0", 1), ("1", 2), ("2", 3)]
+    assert all(j["minutes_before"] is None for j in jobs)       # nothing drawn yet to go by
+    # One project's list says what comes before it in the others.
+    assert [j["position"] for j in await krea.jobs(conn, a, project="webshop")] == [2, 3]
+    assert jobs[1]["folder"] == "C:/q/webshop/oak-co"
+    assert [b["batch"] for b in await krea.batches(conn, a)] == ["b", "Oak & Co"]
+    await krea.start(conn, a)
+    j = (await krea.next_job(conn, a, "pc", claim=True))["job"]
+    await krea.finish(conn, a, j["id"], j["attempts"], "done", files=["D:/old/mimir/b/0.png"], seconds=60)
+    done, waits = (await krea.jobs(conn, a, status=["done"]))[0], await krea.jobs(conn, a, status=["queued"])
+    assert done["position"] is None and done["folder"] == "D:/old/mimir/b"      # where it really is
+    assert [(j["position"], j["minutes_before"]) for j in waits] == [(1, 0), (2, 2)]
+
+
+async def test_each_picture_says_how_far_it_is(conn, world):
+    a = world["agent-a"]["caller"]
+    await krea.add(conn, a, "webshop", "b", [{"prompt": "x", "name": "Oak Log", "seed": 7}], count=3)
+
+    async def look():
+        (j,) = await krea.jobs(conn, a)
+        return j, [p["state"] for p in krea.pictures(j)]
+    j, states = await look()
+    assert states == ["waiting"] * 3
+    p = krea.pictures(j)[1]
+    assert p["seed"] == 8 and p["file"] == f"oak-log_{j['short_id']}_02.png"
+    await krea.start(conn, a)
+    job = (await krea.next_job(conn, a, "pc", claim=True))["job"]
+    assert (await look())[1] == ["loading", "waiting", "waiting"]
+    said = {"phase": "drawing", "remarks": ["low memory\0"], "pictures": [
+        {"seed": 7, "step": 8, "steps": 8, "seconds": 30.5}, {"seed": 8, "step": 3, "steps": 8, "seconds": None}]}
+    assert (await krea.beat(conn, a, job["id"], 1, said))["continue"]
+    await krea.beat(conn, a, job["id"], 1)              # a beat without news keeps the last
+    j, states = await look()
+    assert states == ["painted", "drawing", "waiting"] and krea.pictures(j)[1]["step"] == 3
+    assert j["progress"]["remarks"] == ["low memory"]
+    # Nonsense is dropped, not stored and not an error.
+    for bad in ("x", {"phase": 1, "pictures": "x"}, {"pictures": [1, {"step": float("nan"), "seed": "x"}] * 50}):
+        assert (await krea.beat(conn, a, job["id"], 1, bad))["continue"]
+        await look()
+    await krea.stop(conn, a)
+    assert (await look())[1] == ["waiting"] * 3         # it begins anew
+    await krea.start(conn, a)
+    await krea.next_job(conn, a, "pc", claim=True)
+    assert (await look())[1] == ["loading", "waiting", "waiting"]
+    await krea.finish(conn, a, job["id"], 2, "failed", error="no memory", progress=said)
+    j, states = await look()
+    assert states == ["failed"] * 3 and j["progress"]["remarks"] == ["low memory"]
 
 
 async def test_stop_takes_the_job_back_at_once(conn, world):
@@ -195,6 +253,33 @@ async def test_the_page_opens_folders(server, engine, world):
         assert 'href="mimir-krea:"' in c.get("/krea").text
 
 
+async def test_the_page_shows_the_queue(server, engine, world):
+    a = world["agent-a"]["caller"]
+    async with engine.begin() as c:
+        await krea.next_job(c, a, "pc", claim=False, out="C:/q")
+        await krea.add(c, a, "webshop", "Oak & Co", [{"prompt": f"plank <{i}>", "name": f"p{i}"} for i in range(60)])
+        await krea.add(c, a, "mimir", "logo", [{"prompt": "a well", "name": "well"}], count=2, priority="high")
+    with httpx.Client(base_url=server, follow_redirects=True) as c:
+        c.post("/login", data={"token": ADMIN_TOKEN})
+        page = c.get("/krea").text
+        assert page.index("a well") < page.index("plank &lt;0&gt;") < page.index("plank &lt;1&gt;")
+        assert "C:/q/webshop/oak-co" in page and "Drawing now" not in page
+        assert "the first 50 of 61" in page and "#50" in page and "#51" not in page
+        assert "#61" in c.get("/krea?all=1").text
+        only = c.get("/krea", params={"project": "webshop", "batch": "Oak & Co"}).text
+        assert "#61" in only and "a well" not in only and "batch=Oak+%26+Co" in only     # the refresh keeps it
+        async with engine.begin() as conn:
+            await krea.start(conn, a)
+            j = (await krea.next_job(conn, a, "pc", claim=True))["job"]
+            await krea.beat(conn, a, j["id"], 1, {"phase": "drawing", "remarks": ["odd <thing>"], "pictures": [
+                {"seed": 1, "step": 5, "steps": 8, "seconds": None}]})
+        # Also on another project's page: it is what that one waits for.
+        live = c.get("/krea/live?project=webshop").text
+        assert "Drawing now" in live and "step 5 of 8" in live and "Krea says: odd &lt;thing&gt;" in live
+        r = c.post("/krea/cancel", data={"back": "webshop", "back_batch": "Oak & Co", "project": "webshop", "batch": "Oak & Co"})
+        assert "batch=Oak" in str(r.url) and "cancelled" in r.text
+
+
 def test_the_api_needs_a_token(server):
     with httpx.Client(base_url=f"{server}/api/krea") as c:
         assert c.post("/next", json={}).status_code == 401
@@ -203,6 +288,26 @@ def test_the_api_needs_a_token(server):
         assert c.post("/beat", json={}).status_code == 400
         assert c.post("/beat", json={"id": "x", "attempt": 1}).status_code == 400
         assert c.post("/what", json={}).status_code == 404
+
+
+LOG = """[I] loading diffusion model from 'x.gguf' --- diffusion_engine.cpp:692
+[W] no vision weights detected, vision disabled --- llm.hpp:448
+  |#####   | 303/430 - 406.43MB/s\x1b[K\r  |########| 430/430 - 416.15MB/s\x1b[K
+[I] generating image: 1/2 - seed 5 --- image.cpp:920
+[W] something odd --- a.cpp:1
+[W] something odd --- a.cpp:1
+  |======> | 1/8 -  17.24s/it - ETA 02:00\x1b[K\r  |========| 8/8 -   1.20it/s\x1b[K
+[I] sampling completed, taking 30.76s --- image.cpp:953
+[I] generating image: 2/2 - seed 6 --- image.cpp:920
+  |#####   | 3/4 - 406.43MB/s\x1b[K
+  |======> | 2/8 -   2.36s/it - ETA 00:49\x1b[K"""
+
+
+def test_reading_the_generators_log():
+    assert read_progress("") == {"phase": "loading", "pictures": [], "remarks": []}
+    assert read_progress(LOG) == {"phase": "drawing", "remarks": ["something odd"], "pictures": [
+        {"seed": 5, "step": 8, "steps": 8, "seconds": 30.76}, {"seed": 6, "step": 2, "steps": 8, "seconds": None}]}
+    assert read_progress(LOG + "\n[I] decoding 2 latents --- image.cpp:605")["phase"] == "saving"
 
 
 def test_names_are_plain_names():
@@ -234,6 +339,7 @@ def worker(server, world, tmp_path, monkeypatch):
             "p, n, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]\n"
             "if p == 'slow': time.sleep(60)\n"
             "if p == 'bad': sys.exit('out of memory')\n"
+            "print('[I] generating image: 1/1 - seed 1 --- image.cpp:920')\n"
             "[pathlib.Path(out % i).write_bytes(b'png') for i in range(n)]\n")
     w.command = lambda job, target: [sys.executable, "-c", fake, job["prompt"], str(job["count"]), str(target / "%02d.png")]
     yield w
@@ -258,6 +364,9 @@ async def test_the_worker_draws_and_reports(worker, world, tmp_path):
     assert j["status"] == "done" and len(j["files"]) == 2 and j["seconds"] is not None
     first = tmp_path / "queue/webshop/block-textures" / f"oak-log_{j['short_id']}_01.png"
     assert j["files"][0] == first.as_posix() and first.read_bytes() == b"png"
+    # The page named the file before it was there.
+    assert krea.pictures({**j, "files": []})[0]["file"] == first.name and j["folder"] == first.parent.as_posix()
+    assert j["progress"]["pictures"][0]["seed"] == 1
 
     await _queue(world, [{"prompt": "bad"}])
     worker.step()

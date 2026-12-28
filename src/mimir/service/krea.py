@@ -15,12 +15,14 @@ so, and whatever it reports afterwards is ignored.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from ..krea_names import file_name, folder_name
 from .entries import _default_project, resolve_project
 from .errors import Forbidden, InvalidArgument, NotFound
 from .model import Caller, check_priority
@@ -40,9 +42,16 @@ FAILURES_TO_STOP = 3
 
 COLS = """j.id, j.batch, j.name, j.prompt, j.width, j.height, j.seed, j.count, j.init_image, j.strength,
           j.pixel_lora, j.priority, j.status, j.attempts, j.created_at, j.started_at, j.finished_at, j.seconds,
-          j.files, j.error, p.slug AS project, c.name AS author"""
+          j.files, j.error, j.progress, p.slug AS project, c.name AS author"""
 FROM = "krea_jobs j JOIN projects p ON p.id = j.project_id LEFT JOIN clients c ON c.id = j.created_by"
 ORDER = "CASE j.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, j.seq"
+
+
+# Every open job's place in the queue, over all projects: there is one graphics
+# card, so a project's own list would hide what is drawn before it.
+PLACES = f"""(SELECT j.id, row_number() OVER w AS position, sum(j.count) OVER w - j.count AS before
+                FROM krea_jobs j WHERE j.status IN ('queued', 'running')
+              WINDOW w AS (ORDER BY j.status = 'queued', {ORDER}))"""
 
 
 def _now() -> datetime:
@@ -63,7 +72,63 @@ def _job(r) -> dict:
             d[k] = round(d[k], 3)
     for k in ("created_at", "started_at", "finished_at"):
         d[k] = _iso(d[k])
+    # A job that was stopped goes back into the queue and begins anew.
+    d["progress"] = _read(d["progress"]) if d["status"] in ("running", "done", "failed") else None
     return d
+
+
+def _read(v) -> dict | None:
+    return json.loads(v) if isinstance(v, str) else v
+
+
+def _folder(out: str | None, project: str, batch: str, file: str | None = None) -> str | None:
+    """Where a batch's pictures are, or will be once the worker has said where it draws."""
+    if file:
+        return file.replace("\\", "/").rsplit("/", 1)[0]
+    return f"{out}/{folder_name(project, batch)}" if out else None
+
+
+def _progress(p) -> str | None:
+    """The worker's report on a run, cut down to what the page shows."""
+    if not isinstance(p, dict):
+        return None
+
+    def num(v, top: float):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= top else None
+
+    pictures = p.get("pictures") if isinstance(p.get("pictures"), list) else []
+    remarks = p.get("remarks") if isinstance(p.get("remarks"), list) else []
+    return json.dumps({
+        "phase": p["phase"] if p.get("phase") in ("loading", "drawing", "saving") else "loading",
+        "pictures": [{"seed": num(x.get("seed"), 2**32), "step": num(x.get("step"), 1000),
+                      "steps": num(x.get("steps"), 1000), "seconds": num(x.get("seconds"), 1e6)}
+                     for x in pictures[:MAX_COUNT] if isinstance(x, dict)],
+        # Postgres takes no NUL character, not even in JSON.
+        "remarks": [str(r)[:300].replace("\0", "") for r in remarks[:5]]})
+
+
+def pictures(job: dict) -> list[dict]:
+    """A job's pictures one by one: its file, seed, state and how far it is.
+    One prompt makes up to eight, and they are drawn one after the other."""
+    said = (job["progress"] or {}).get("pictures", [])
+    saving = (job["progress"] or {}).get("phase") == "saving"
+    out = []
+    for i in range(job["count"]):
+        p = said[i] if i < len(said) else {}
+        state = {"done": "drawn", "queued": "waiting"}.get(job["status"], job["status"])
+        if job["status"] == "running":
+            if saving:
+                state = "saving"
+            elif not p:
+                state = "loading" if i == 0 else "waiting"
+            else:
+                state = "drawing" if p.get("seconds") is None else "painted"
+        file = job["files"][i] if i < len(job["files"]) else None
+        out.append({"number": i + 1, "state": state, "seed": p.get("seed") or job["seed"] + i,
+                    "step": p.get("step"), "steps": p.get("steps"), "seconds": p.get("seconds"),
+                    "file": file.replace("\\", "/").rsplit("/", 1)[-1] if file
+                            else file_name(job["name"], job["short_id"], i + 1)})
+    return out
 
 
 def _visible(caller: Caller, params: dict) -> str:
@@ -139,7 +204,8 @@ async def add(conn: AsyncConnection, caller: Caller, project: str | None, batch:
             VALUES (:p, :b, :name, :prompt, :w, :h, :seed, :n, :init, :strength, :l, :pr, :c) RETURNING id
         """), {**shared, **r})).scalar_one())[:8])
     s = await state(conn, caller)
-    return {"batch": batch, "added": len(ids), "ids": ids, "queued": s["queued"], "running": s["running"]}
+    return {"batch": batch, "added": len(ids), "ids": ids, "queued": s["queued"], "running": s["running"],
+            "folder": _folder(s["worker"]["out"], proj["slug"], batch)}
 
 
 async def _row(conn: AsyncConnection, *, lock: bool = False):
@@ -147,6 +213,15 @@ async def _row(conn: AsyncConnection, *, lock: bool = False):
         SELECT q.*, c.name AS changed_by_name FROM krea_queue q LEFT JOIN clients c ON c.id = q.changed_by
         {'FOR UPDATE OF q' if lock else ''}
     """))).mappings().one()
+
+
+async def _per_picture(conn: AsyncConnection) -> float | None:
+    """Seconds a picture took lately."""
+    return (await conn.execute(text("""
+        SELECT sum(seconds) / sum(count) FROM (
+            SELECT seconds, count FROM krea_jobs WHERE status = 'done' AND seconds IS NOT NULL
+             ORDER BY finished_at DESC LIMIT 20) x
+    """))).scalar_one()
 
 
 async def state(conn: AsyncConnection, caller: Caller) -> dict:
@@ -159,11 +234,7 @@ async def state(conn: AsyncConnection, caller: Caller) -> dict:
                coalesce(sum(count) FILTER (WHERE status IN ('queued', 'running')), 0) AS pictures
           FROM krea_jobs WHERE status IN ('queued', 'running')
     """))).mappings().one()
-    per = (await conn.execute(text("""
-        SELECT sum(seconds) / sum(count) FROM (
-            SELECT seconds, count FROM krea_jobs WHERE status = 'done' AND seconds IS NOT NULL
-             ORDER BY finished_at DESC LIMIT 20) x
-    """))).scalar_one()
+    per = await _per_picture(conn)
     seen = q["worker_seen_at"]
     return {
         "running": q["running"], "stop_at": _iso(q["stop_at"]) if q["running"] else None, "note": q["note"],
@@ -173,7 +244,7 @@ async def state(conn: AsyncConnection, caller: Caller) -> dict:
         "queued": n["queued"], "pictures_left": int(n["pictures"]),
         "minutes_left": round(n["pictures"] * per / 60) if per else None,
         "worker": {"online": bool(seen and _now() - seen < ONLINE_WITHIN), "host": q["worker_host"],
-                   "note": q["worker_note"], "seen_at": _iso(seen)},
+                   "note": q["worker_note"], "seen_at": _iso(seen), "out": q["worker_out"]},
     }
 
 
@@ -212,11 +283,8 @@ async def _stop_if_empty(conn: AsyncConnection) -> None:
             await _switch(conn, False, note="Everything is drawn.")
 
 
-async def jobs(conn: AsyncConnection, caller: Caller, *, project: str | None = None, batch: str | None = None,
-               status: list[str] | None = None, limit: int = 50) -> list[dict]:
-    """Open jobs in the order they will be drawn, then finished ones, newest first."""
-    caller.require("read")
-    params: dict = {"lim": max(1, min(int(limit), 500))}
+async def _which(conn: AsyncConnection, caller: Caller, params: dict, project: str | None, batch: str | None,
+                 status: list[str] | None) -> str:
     where = [_visible(caller, params)]
     if project:
         params["pid"] = (await resolve_project(conn, caller, project))["id"]
@@ -229,16 +297,43 @@ async def jobs(conn: AsyncConnection, caller: Caller, *, project: str | None = N
             raise InvalidArgument(f"status must be some of {', '.join(STATUSES)}")
         params["st"] = list(status)
         where.append("j.status = ANY(CAST(:st AS text[]))")
+    return " AND ".join(where)
+
+
+async def count(conn: AsyncConnection, caller: Caller, *, project: str | None = None, batch: str | None = None,
+                status: list[str] | None = None) -> int:
+    caller.require("read")
+    params: dict = {}
+    where = await _which(conn, caller, params, project, batch, status)
+    return (await conn.execute(text(f"SELECT count(*) FROM {FROM} WHERE {where}"), params)).scalar_one()
+
+
+async def jobs(conn: AsyncConnection, caller: Caller, *, project: str | None = None, batch: str | None = None,
+               status: list[str] | None = None, limit: int = 50) -> list[dict]:
+    """Open jobs in the order they will be drawn, then finished ones, newest
+    first. An open one says its place in the whole queue, and about how many
+    minutes of drawing come before it."""
+    caller.require("read")
+    params: dict = {"lim": max(1, min(int(limit), 500))}
+    where = await _which(conn, caller, params, project, batch, status)
+    per, worker_out = await _per_picture(conn), (await _row(conn))["worker_out"]
     rows = (await conn.execute(text(f"""
-        SELECT {COLS} FROM {FROM} WHERE {' AND '.join(where)}
+        SELECT {COLS}, o.position, o.before FROM {FROM} LEFT JOIN {PLACES} o ON o.id = j.id WHERE {where}
          ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
                   j.finished_at DESC NULLS LAST, {ORDER} LIMIT :lim
     """), params)).mappings().all()
-    return [_job(r) for r in rows]
+    out = []
+    for r in rows:
+        d = _job(r)
+        before = d.pop("before")
+        d["minutes_before"] = round(int(before) * per / 60) if before is not None and per else None
+        d["folder"] = _folder(worker_out, d["project"], d["batch"], d["files"][0] if d["files"] else None)
+        out.append(d)
+    return out
 
 
 async def batches(conn: AsyncConnection, caller: Caller, *, project: str | None = None, days: int = 30) -> list[dict]:
-    """Batches with work left, then those finished in the last `days` days."""
+    """Batches with work left, in the order they are drawn, then those finished in the last `days` days."""
     caller.require("read")
     params: dict = {"cut": _now() - timedelta(days=days)}
     where = [_visible(caller, params)]
@@ -256,15 +351,18 @@ async def batches(conn: AsyncConnection, caller: Caller, *, project: str | None 
           FROM {FROM} WHERE {' AND '.join(where)}
          GROUP BY p.slug, j.batch
         HAVING count(*) FILTER (WHERE j.status IN ('queued', 'running')) > 0 OR max(j.finished_at) >= :cut
-         ORDER BY count(*) FILTER (WHERE j.status IN ('queued', 'running')) = 0, max(j.finished_at) DESC NULLS LAST,
-                  min(j.seq)
+         ORDER BY count(*) FILTER (WHERE j.status IN ('queued', 'running')) = 0,
+                  min(CASE j.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END)
+                      FILTER (WHERE j.status IN ('queued', 'running')),
+                  min(j.seq) FILTER (WHERE j.status IN ('queued', 'running')),
+                  max(j.finished_at) DESC NULLS LAST
     """), params)).mappings().all()
+    worker_out = (await _row(conn))["worker_out"]
     out = []
     for r in rows:
         d = dict(r)
-        file = d.pop("file")
         d["last"] = _iso(d["last"])
-        d["folder"] = file.replace("\\", "/").rsplit("/", 1)[0] if file else None
+        d["folder"] = _folder(worker_out, d["project"], d["batch"], d.pop("file"))
         out.append(d)
     return out
 
@@ -335,17 +433,20 @@ def _require_worker(caller: Caller) -> None:
         raise Forbidden("the worker draws for every project: give it a token without a project list")
 
 
-async def next_job(conn: AsyncConnection, caller: Caller, host: str, *, claim: bool, note: str = "") -> dict:
+async def next_job(conn: AsyncConnection, caller: Caller, host: str, *, claim: bool, note: str = "",
+                   out: str = "") -> dict:
     """The worker's heartbeat, and with `claim` its request for work."""
     _require_worker(caller)
     q = await _row(conn, lock=True)
     now = _now()
     host, note = str(host)[:80], str(note)[:300]
+    out = str(out or "")[:300].rstrip("/") or q["worker_out"]       # a worker from before 0006 does not say
     # Not on every call: the server's disk is an SD card.
     if (q["worker_seen_at"] is None or now - q["worker_seen_at"] > SEEN_EVERY
-            or (q["worker_host"], q["worker_note"]) != (host, note)):
-        await conn.execute(text("UPDATE krea_queue SET worker_host = :h, worker_note = :n, worker_seen_at = now()"),
-                           {"h": host, "n": note})
+            or (q["worker_host"], q["worker_note"], q["worker_out"]) != (host, note, out)):
+        await conn.execute(text("""
+            UPDATE krea_queue SET worker_host = :h, worker_note = :n, worker_out = :o, worker_seen_at = now()
+        """), {"h": host, "n": note, "o": out})
     if not q["running"]:
         return {"running": False, "job": None}
     await conn.execute(text("UPDATE krea_jobs SET status = 'queued' WHERE status = 'running' AND beat_at < :t"),
@@ -362,18 +463,19 @@ async def next_job(conn: AsyncConnection, caller: Caller, host: str, *, claim: b
         return {"running": False, "job": None}
     await conn.execute(text("""
         UPDATE krea_jobs SET status = 'running', attempts = attempts + 1, started_at = now(), beat_at = now(),
-                             error = NULL WHERE id = :i
+                             error = NULL, progress = NULL WHERE id = :i
     """), {"i": jid})
     row = (await conn.execute(text(f"SELECT {COLS} FROM {FROM} WHERE j.id = :i"), {"i": jid})).mappings().one()
     return {"running": True, "job": _job(row)}
 
 
-async def beat(conn: AsyncConnection, caller: Caller, job_id: str, attempt: int) -> dict:
+async def beat(conn: AsyncConnection, caller: Caller, job_id: str, attempt: int, progress: dict | None = None) -> dict:
     """Go on drawing? No once the job was stopped, cancelled or given away."""
     _require_worker(caller)
     r = (await conn.execute(text("""
-        UPDATE krea_jobs SET beat_at = now() WHERE id = :i AND attempts = :a AND status = 'running' RETURNING 1
-    """), {"i": UUID(str(job_id)), "a": int(attempt)})).first()
+        UPDATE krea_jobs SET beat_at = now(), progress = coalesce(CAST(:p AS jsonb), progress)
+         WHERE id = :i AND attempts = :a AND status = 'running' RETURNING 1
+    """), {"i": UUID(str(job_id)), "a": int(attempt), "p": _progress(progress)})).first()
     if r:
         await conn.execute(text("UPDATE krea_queue SET worker_seen_at = now() WHERE worker_seen_at < :t"),
                            {"t": _now() - SEEN_EVERY})
@@ -381,17 +483,19 @@ async def beat(conn: AsyncConnection, caller: Caller, job_id: str, attempt: int)
 
 
 async def finish(conn: AsyncConnection, caller: Caller, job_id: str, attempt: int, status: str, *,
-                 files: list[str] | None = None, error: str | None = None, seconds: float | None = None) -> dict:
+                 files: list[str] | None = None, error: str | None = None, seconds: float | None = None,
+                 progress: dict | None = None) -> dict:
     _require_worker(caller)
     if status not in ("done", "failed", "queued"):
         raise InvalidArgument("status must be done, failed or queued")
     q = await _row(conn, lock=True)
     r = (await conn.execute(text("""
         UPDATE krea_jobs SET status = :s, files = CAST(:f AS text[]), error = :e, seconds = :sec,
-                             finished_at = CASE WHEN :s = 'queued' THEN NULL ELSE now() END
+                             finished_at = CASE WHEN :s = 'queued' THEN NULL ELSE now() END,
+                             progress = coalesce(CAST(:p AS jsonb), progress)
          WHERE id = :i AND attempts = :a AND status = 'running' RETURNING 1
     """), {"i": UUID(str(job_id)), "a": int(attempt), "s": status, "f": [str(f) for f in files or []],
-           "e": (error or "")[:2000] or None, "sec": seconds})).first()
+           "e": (error or "")[:2000] or None, "sec": seconds, "p": _progress(progress)})).first()
     if r is None:
         return {"accepted": False}
     if status == "failed" and q["running"]:
@@ -412,5 +516,5 @@ async def briefing_lines(conn: AsyncConnection, caller: Caller, project: str, da
         if b["total"] == b["cancelled"]:
             continue
         parts = [f"{b['done']} drawn"] + [f"{b[k]} {k}" for k in ("waiting", "failed") if b[k]]
-        out.append(f"Krea batch \"{b['batch']}\": {', '.join(parts)}" + (f" · {b['folder']}" if b["folder"] else ""))
+        out.append(f"Krea batch \"{b['batch']}\": {', '.join(parts)}" + (f" · {b['folder']}" if b["done"] else ""))
     return out

@@ -41,6 +41,8 @@ from urllib.parse import unquote
 import certifi
 import httpx
 
+from .krea_names import file_name, folder_name, safe
+
 log = logging.getLogger("krea")
 
 IDLE_WAIT, BUSY_WAIT, BEAT_EVERY = 15, 10, 4
@@ -58,15 +60,38 @@ def _others_draw() -> bool:
     tasks = _output("tasklist", "/fo", "csv", "/nh").lower()
     return '"sd-cli.exe"' in tasks or '"sd-server.exe"' in tasks
 NO_WINDOW = 0x08000000 | 0x00004000     # CREATE_NO_WINDOW, BELOW_NORMAL_PRIORITY_CLASS
-RESERVED = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)$")
 PICTURES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 LINK = "mimir-krea"
 
+# What the generator writes into its log, in this order for every picture.
+# Its loading bars look like the step bars but count MB/s.
+_BEGUN = re.compile(r"generating image: (\d+)/\d+ - seed (\d+)")
+_STEP = re.compile(r"\|\s*(\d+)/(\d+) -\s+[\d.]+(?:s/it|it/s)")
+_SAMPLED = re.compile(r"sampling completed, taking ([\d.]+)s")
+_DECODING = re.compile(r"decoding \d+ latents")
+_REMARK = re.compile(r"^\[[WE]\] (.+?)(?: --- \S+:\d+)?$")
+# Said on every run, about a part of the text model that is not used.
+_USUAL = "no vision weights detected"
 
-def safe(name: str) -> str:
-    """A name that is one plain folder or file name, whatever was asked for."""
-    s = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-")[:60] or "x"
-    return s + "_" if RESERVED.match(s) else s
+
+def read_progress(text: str) -> dict:
+    """How far a run is, from the generator's log so far. The pictures of one
+    prompt are drawn one after the other, then turned into files together."""
+    p: dict = {"phase": "loading", "pictures": [], "remarks": []}
+    for line in re.split(r"[\r\n]+", text):
+        if m := _BEGUN.search(line):
+            p["phase"] = "drawing"
+            p["pictures"].append({"seed": int(m[2]), "step": 0, "steps": None, "seconds": None})
+        elif m := _REMARK.match(line):
+            if _USUAL not in line and m[1] not in p["remarks"]:
+                p["remarks"].append(m[1])
+        elif p["phase"] == "drawing" and (m := _STEP.search(line)):
+            p["pictures"][-1].update(step=int(m[1]), steps=int(m[2]))
+        elif p["phase"] == "drawing" and (m := _SAMPLED.search(line)):
+            p["pictures"][-1]["seconds"] = float(m[1])
+        elif _DECODING.search(line):
+            p["phase"] = "saving"
+    return p
 
 
 def linked_folder(link: str, out: Path) -> Path:
@@ -173,7 +198,7 @@ class Worker:
         init = job["init_image"]
         if init and (Path(init).suffix.lower() not in PICTURES or not Path(init).is_file()):
             return {"status": "failed", "error": f"no such picture on {self.host}: {init}"}
-        folder = self.out / safe(job["project"]) / safe(job["batch"])
+        folder = self.out / folder_name(job["project"], job["batch"])
         logs = self.out / "logs"
         # Drawn beside its place and moved when whole: a stopped run leaves nothing behind.
         part = self.out / "part" / job["short_id"]
@@ -183,6 +208,12 @@ class Worker:
         log_file = logs / f"{job['short_id']}.log"
         began, beaten = time.monotonic(), time.monotonic()
         limit = 600 + 120 * job["count"]
+
+        def progress() -> dict | None:
+            try:
+                return read_progress(log_file.read_text("utf-8", "replace"))
+            except (OSError, ValueError, IndexError):       # only for the page: never a reason to fail
+                return None
         try:
             with log_file.open("w", encoding="utf-8") as f:
                 proc = subprocess.Popen(self.command(job, part), stdout=f, stderr=subprocess.STDOUT,
@@ -191,11 +222,12 @@ class Worker:
                     while proc.poll() is None:
                         time.sleep(0.5)
                         if time.monotonic() - began > limit:
-                            return {"status": "failed", "error": f"took longer than {limit // 60} minutes, see {log_file}"}
+                            return {"status": "failed", "progress": progress(),
+                                    "error": f"took longer than {limit // 60} minutes, see {log_file}"}
                         if time.monotonic() - beaten >= BEAT_EVERY:
                             beaten = time.monotonic()
                             try:
-                                if not self.call("beat", id=job["id"], attempt=job["attempts"])["continue"]:
+                                if not self.call("beat", id=job["id"], attempt=job["attempts"], progress=progress())["continue"]:
                                     return None
                             except (httpx.HTTPError, ValueError) as e:
                                 log.warning("Mímir does not answer, drawing on: %s", e)
@@ -206,14 +238,16 @@ class Worker:
             drawn = sorted(part.glob("*.png"))
             if proc.returncode or len(drawn) < job["count"]:
                 tail = " ".join(log_file.read_text("utf-8", "replace").split()[-40:])
-                return {"status": "failed", "error": f"Krea failed (code {proc.returncode}), see {log_file}: {tail}"}
+                return {"status": "failed", "progress": progress(),
+                        "error": f"Krea failed (code {proc.returncode}), see {log_file}: {tail}"}
             folder.mkdir(parents=True, exist_ok=True)
             files = []
             for i, p in enumerate(drawn, 1):
-                to = folder / f"{safe(job['name'])}_{job['short_id']}_{i:02d}.png"
+                to = folder / file_name(job["name"], job["short_id"], i)
                 os.replace(p, to)
                 files.append(to.as_posix())
-            return {"status": "done", "files": files, "seconds": round(time.monotonic() - began, 1)}
+            return {"status": "done", "files": files, "seconds": round(time.monotonic() - began, 1),
+                    "progress": progress()}
         except OSError as e:
             return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
         finally:
@@ -230,12 +264,13 @@ class Worker:
 
     def step(self) -> int:
         """One round: ask, and draw if there is something to. Returns the seconds to wait."""
-        if not self.call("next", host=self.host, claim=False, note=self.note)["running"]:
+        about = {"host": self.host, "out": self.out.as_posix()}
+        if not self.call("next", **about, claim=False, note=self.note)["running"]:
             self.note = ""
             keep_awake(False)
             return IDLE_WAIT
         self.note = in_the_way()
-        got = self.call("next", host=self.host, claim=not self.note, note=self.note)
+        got = self.call("next", **about, claim=not self.note, note=self.note)
         job = got["job"]
         if job is None:
             return BUSY_WAIT if got["running"] else IDLE_WAIT
