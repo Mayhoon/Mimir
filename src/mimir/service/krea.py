@@ -40,7 +40,7 @@ SEEN_EVERY = timedelta(seconds=30)
 # burning through the whole queue.
 FAILURES_TO_STOP = 3
 
-COLS = """j.id, j.batch, j.name, j.prompt, j.width, j.height, j.seed, j.count, j.init_image, j.strength,
+COLS = """j.id, j.batch, j.name, j.prompt, j.width, j.height, j.seed, j.count, j.init_image, j.mask_image, j.strength,
           j.pixel_lora, j.priority, j.status, j.attempts, j.created_at, j.started_at, j.finished_at, j.seconds,
           j.files, j.error, j.progress, p.slug AS project, c.name AS author"""
 FROM = "krea_jobs j JOIN projects p ON p.id = j.project_id LEFT JOIN clients c ON c.id = j.created_by"
@@ -171,8 +171,11 @@ def _prompt(p: dict, i: int) -> dict:
         strength = 0.5 if strength is None else float(strength)
         if not 0 < strength <= 1:
             raise InvalidArgument(f"prompt {i}: strength must be above 0 and at most 1")
+    mask = str(p.get("mask_image") or "").strip() or None
+    if mask and init is None:
+        raise InvalidArgument(f"prompt {i}: mask_image needs an init_image, the picture of which it keeps a part")
     return {"prompt": prompt, "name": str(p.get("name") or "").strip()[:80] or f"picture-{i:03d}",
-            "seed": _int(p.get("seed", 1), f"prompt {i}: seed", 0, 2**31 - 1), "init": init, "strength": strength}
+            "seed": _int(p.get("seed", 1), f"prompt {i}: seed", 0, 2**31 - 1), "init": init, "mask": mask, "strength": strength}
 
 
 # ---- agents and people -------------------------------------------------------
@@ -200,8 +203,8 @@ async def add(conn: AsyncConnection, caller: Caller, project: str | None, batch:
     for r in rows:
         ids.append(str((await conn.execute(text("""
             INSERT INTO krea_jobs (project_id, batch, name, prompt, width, height, seed, count, init_image,
-                                   strength, pixel_lora, priority, created_by)
-            VALUES (:p, :b, :name, :prompt, :w, :h, :seed, :n, :init, :strength, :l, :pr, :c) RETURNING id
+                                   mask_image, strength, pixel_lora, priority, created_by)
+            VALUES (:p, :b, :name, :prompt, :w, :h, :seed, :n, :init, :mask, :strength, :l, :pr, :c) RETURNING id
         """), {**shared, **r})).scalar_one())[:8])
     s = await state(conn, caller)
     return {"batch": batch, "added": len(ids), "ids": ids, "queued": s["queued"], "running": s["running"],

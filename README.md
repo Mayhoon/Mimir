@@ -127,6 +127,9 @@ queue** page; either starts and stops the drawing.
 - A batch with finished pictures is named at the top of the project's briefing,
   with its folder, for as many days as the briefing looks back.
 
+- A prompt can start from a picture (`init_image`, `strength`) and keep a part of
+  it (`mask_image`: Krea draws where it is white).
+
 Mímir only keeps the list. The drawing is done by a worker on the PC (Windows,
 where the generator is), which asks Mímir for work every 15 seconds:
 

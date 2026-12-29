@@ -49,6 +49,8 @@ IDLE_WAIT, BUSY_WAIT, BEAT_EVERY = 15, 10, 4
 # Krea takes about 7.4 GB for its model and some for the rest.
 MIN_FREE_MB = 8500
 BUSY_PERCENT = 50
+# Larger pictures than this do not fit when they are decoded in one piece.
+TILE_FROM = 2_000_000
 # Someone drawing a series by hand has short gaps between pictures. Stepping
 # into one would make their next run fail, so Krea must have been quiet a while.
 QUIET_SECONDS = 120
@@ -191,13 +193,17 @@ class Worker:
             cmd += ["--lora-model-dir", str(m)]
         if job["init_image"]:
             cmd += ["-i", job["init_image"], "--strength", str(job["strength"])]
+        if job.get("mask_image"):
+            cmd += ["--mask", job["mask_image"]]
+        if job["width"] * job["height"] > TILE_FROM:
+            cmd += ["--vae-tiling"]
         return cmd
 
     def draw(self, job: dict) -> dict | None:
         """Draw one job. Returns what to report, or None if it was taken away."""
-        init = job["init_image"]
-        if init and (Path(init).suffix.lower() not in PICTURES or not Path(init).is_file()):
-            return {"status": "failed", "error": f"no such picture on {self.host}: {init}"}
+        for given in filter(None, (job["init_image"], job.get("mask_image"))):
+            if Path(given).suffix.lower() not in PICTURES or not Path(given).is_file():
+                return {"status": "failed", "error": f"no such picture on {self.host}: {given}"}
         folder = self.out / folder_name(job["project"], job["batch"])
         logs = self.out / "logs"
         # Drawn beside its place and moved when whole: a stopped run leaves nothing behind.

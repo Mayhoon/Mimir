@@ -191,7 +191,7 @@ async def test_cancel_only_your_own(conn, world):
 async def test_what_is_refused(conn, world):
     a = world["agent-a"]["caller"]
     for prompts, kw in ([], {}), ([{"prompt": " "}], {}), (P, {"width": 1000}), (P, {"height": 4096}), (P, {"count": 9}), \
-            ([{"prompt": "x", "strength": 0.5}], {}), ([{"prompt": "x", "init_image": "C:/a.png", "strength": 2}], {}):
+            ([{"prompt": "x", "strength": 0.5}], {}), ([{"prompt": "x", "mask_image": "C:/m.png"}], {}), ([{"prompt": "x", "init_image": "C:/a.png", "strength": 2}], {}):
         with pytest.raises(InvalidArgument):
             await krea.add(conn, a, "webshop", "b", prompts, **kw)
     with pytest.raises(Forbidden):
@@ -208,11 +208,12 @@ async def test_what_is_refused(conn, world):
 async def test_agents_use_it_over_mcp(server, world):
     async with Client(f"{server}/mcp", auth=BearerAuth(world["agent-a"]["token"])) as c:
         made = _data(await c.call_tool("krea_add", {"project": "webshop", "batch": "blocks", "prompts": [
-            {"prompt": "stone", "name": "stone"}, {"prompt": "dirt", "init_image": "C:/dirt.png", "strength": 0.3}]}))
+            {"prompt": "stone", "name": "stone"}, {"prompt": "dirt", "init_image": "C:/dirt.png", "mask_image": "C:/mask.png", "strength": 0.3}]}))
         assert made["added"] == 2 and not made["running"]
         assert _data(await c.call_tool("krea_switch", {"action": "start", "minutes": 60}))["running"]
         q = _data(await c.call_tool("krea_queue", {"project": "webshop"}))
         assert q["batches"][0]["waiting"] == 2 and [j["name"] for j in q["jobs"]] == ["stone", "picture-002"]
+        assert [j["mask_image"] for j in q["jobs"]] == [None, "C:/mask.png"]
         assert not _data(await c.call_tool("krea_switch", {"action": "stop"}))["running"]
         assert _data(await c.call_tool("krea_cancel", {"project": "webshop", "batch": "blocks"}))["cancelled"] == 2
 
@@ -375,7 +376,21 @@ async def test_the_worker_draws_and_reports(worker, world, tmp_path):
     await _queue(world, [{"prompt": "ok", "init_image": str(tmp_path / "gone.png")}])
     worker.step()
     assert any("no such picture" in (x["error"] or "") for x in await _jobs(world))
+    (tmp_path / "start.png").write_bytes(b"png")
+    await _queue(world, [{"prompt": "ok", "init_image": str(tmp_path / "start.png"), "mask_image": str(tmp_path / "no mask.png")}])
+    worker.step()
+    assert any("no mask.png" in (x["error"] or "") for x in await _jobs(world))
     assert not list((tmp_path / "queue/part").iterdir())
+
+
+def test_the_generators_command(tmp_path):
+    w = Worker("", "", tmp_path, client=object())
+    job = {"prompt": "x", "pixel_lora": False, "width": 1024, "height": 1024, "seed": 1, "count": 1,
+           "init_image": None, "mask_image": None, "strength": None}
+    plain = w.command(job, tmp_path)
+    assert not {"-i", "--mask", "--vae-tiling"} & set(plain)
+    cmd = w.command({**job, "init_image": "a.png", "mask_image": "m.png", "strength": 1.0, "width": 2048, "height": 1920}, tmp_path)
+    assert cmd[cmd.index("--mask") + 1] == "m.png" and cmd[cmd.index("--strength") + 1] == "1.0" and "--vae-tiling" in cmd
 
 
 async def test_stop_ends_the_generator(worker, world, tmp_path):

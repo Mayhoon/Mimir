@@ -40,6 +40,7 @@ class KreaPrompt(BaseModel):
     seed: int = 1
     init_image: str | None = Field(default=None, description="Absolute path on the PC of a picture to start from. It must still exist when the job runs: no scratchpad.")
     strength: float | None = Field(default=None, description="With init_image: 0 keeps it, 1 forgets it.")
+    mask_image: str | None = Field(default=None, description="With init_image: absolute path of a picture of the same size. Krea draws where it is white and keeps the start picture where it is black.")
 
 
 async def _caller() -> Caller:

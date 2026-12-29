@@ -15,7 +15,7 @@
     <span class="quiet">seed {{ p.seed }}{% if p.seconds %} · {{ p.seconds|round(1) }} s{% endif %}</span></li>
   {% endfor %}
 </ol>
-{% if j.init_image %}<div class="quiet">Starts from <span class="path">{{ j.init_image }}</span>, strength {{ j.strength }}</div>{% endif %}
+{% if j.init_image %}<div class="quiet">Starts from <span class="path">{{ j.init_image }}</span>, strength {{ j.strength }}{% if j.mask_image %}; draws only the white parts of <span class="path">{{ j.mask_image }}</span>{% endif %}</div>{% endif %}
 {% for r in (j.progress or {}).remarks or [] %}<div class="kqw">Krea says: {{ r }}</div>{% endfor %}
 {% if j.error %}<div class="kqe">{{ j.error }}</div>{% endif %}
 {% endmacro %}
